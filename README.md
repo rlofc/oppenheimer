@@ -39,9 +39,9 @@ A board is a folder. Each task in it is a plain markdown file, and a `board.toml
 2. **Dive In**: Navigate to the directory and run `cargo build --release`
 3. **Create Your First List**: Start organizing like a pro! using `cargo run --release my_project` - this creates a `my_project/` folder in the current directory to hold your board.
 
-## Moving from 0.4.x to 0.5
+## Moving from 0.5.x to 0.6
 
-Up to 0.4.x a whole board lived in one markdown file - `## To Do` headings for the lists, `- [ ]` bullets for the tasks, and an indented bare bullet under a task for its sub-board. 0.5 keeps a board in a folder instead, one file per task. Point `migrate` at the old file and name the folder you want:
+Up to 0.5.x a whole board lived in one markdown file - `## To Do` headings for the lists, `- [ ]` bullets for the tasks, and an indented bare bullet under a task for its sub-board. 0.6 keeps a board in a folder instead, one file per task. Point `migrate` at the old file and name the folder you want:
 
     oppenheimer my_project migrate old_board.md
 
@@ -101,7 +101,7 @@ Closing a task means three things, in order. First, capture whatever leftover ga
 - `oppenheimer <board_name> claim <task_id_or_path> --id=<agent_id>` marks a task as claimed by `<agent_id>` and prints its file path. `<task_id_or_path>` takes either the bare 8-character id or a full path - anything ending in `<id>.md`, which is exactly what `add`, `print` and `next` hand back. A later claim overwrites an earlier one.
 - `oppenheimer <board_name> close --id=<task_id_or_path>` marks a task done and prints its file path. It's idempotent, so closing an already-closed task succeeds and returns the path without touching anything.
 - `oppenheimer <board_name> next [--list=name]` prints the full path of the first OPEN, unclaimed task and nothing else - no labeled fields. Without `--list` it looks for a list named "next" or "todo" (case-insensitive, whichever comes first in the board) and errors if neither exists. With `--list=name` it looks there instead. If there's no eligible task, it prints nothing and exits non-zero. Read-only.
-- `oppenheimer <board_name> migrate <old_board.md>` converts a pre-0.5 single-file board into a `<board_name>/` board folder, and prints the folder's full path. The source file is only read, and the target folder has to not exist yet. See [Moving from 0.4.x to 0.5](#moving-from-04x-to-05).
+- `oppenheimer <board_name> migrate <old_board.md>` converts a pre-0.6 single-file board into a `<board_name>/` board folder, and prints the folder's full path. The source file is only read, and the target folder has to not exist yet. See [Moving from 0.5.x to 0.6](#moving-from-05x-to-06).
 - `oppenheimer <board_name> install-skill` installs the Claude Code skill at `.claude/skills/oppenheimer/SKILL.md`, wired to this board.
 - `oppenheimer <board_name> install-templates` installs `.templates/default.md` with the Story and Specification skeleton. It leaves an existing `default.md` alone.
 - `oppenheimer <board_name> install-commands` installs the `/next` and `/specify` slash commands at `.claude/commands/`, wired to this board.

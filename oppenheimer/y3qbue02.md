@@ -8,7 +8,7 @@ claimed = "claude"
 +++
 # Rewrite the README around file storage and the agent workflow #docs
 
-Re-document the app to match what it actually does now: the board-as-a-folder layout and the concurrency guarantees that matter once something other than the TUI writes to it, the agent command line, and the capture/specify/pick-up workflow with Claude. Adds an upgrade section for moving from 0.4.x to 0.5, and credits taskell and kanban-md.
+Re-document the app to match what it actually does now: the board-as-a-folder layout and the concurrency guarantees that matter once something other than the TUI writes to it, the agent command line, and the capture/specify/pick-up workflow with Claude. Adds an upgrade section for moving from 0.5.x to 0.6, and credits taskell and kanban-md.
 
 ## Commits
 

@@ -1,10 +1,10 @@
-//! Migration from the pre-0.5 single-file board format to the 0.5 board
+//! Migration from the pre-0.6 single-file board format to the 0.6 board
 //! folder.
 //!
-//! Up to 0.4.x a whole board - lists, tasks, and any nested sub-boards -
+//! Up to 0.5.x a whole board - lists, tasks, and any nested sub-boards -
 //! lived in one markdown file: `## <list name>` headings for the lists,
 //! `- [ ]`/`- [x]` bullets for the tasks, and a nested bare bullet under a
-//! task naming a list of its sub-board, recursively. 0.5 stores each task
+//! task naming a list of its sub-board, recursively. 0.6 stores each task
 //! as its own `<id>.md` file with a `board.toml` recording list membership
 //! and order, so the old file has to be read once and written back out in
 //! the new shape.
@@ -41,7 +41,7 @@ struct ParsedItem {
 /// A single meaningful line of the legacy file, with the leading
 /// whitespace already measured. Blank lines, the `# Project Name` title
 /// and anything that isn't a heading or a bullet are dropped during
-/// lexing, matching what the pre-0.5 markdown parser ignored.
+/// lexing, matching what the pre-0.6 markdown parser ignored.
 struct Ln {
     /// 1-based line number in the source file, for error messages.
     number: usize,
@@ -59,7 +59,7 @@ enum Kind {
 }
 
 /// Reads the legacy board file at `source` and writes it back out as a
-/// 0.5 board folder at `target`. `target` must not exist yet - it's
+/// 0.6 board folder at `target`. `target` must not exist yet - it's
 /// created only once the whole file has been parsed, so a malformed
 /// source leaves nothing behind.
 pub fn migrate(source: &Path, target: &Path) -> Result<MigrationSummary, String> {
@@ -78,7 +78,7 @@ pub fn migrate(source: &Path, target: &Path) -> Result<MigrationSummary, String>
     let parsed = parse_legacy(&raw)?;
     if parsed.is_empty() {
         return Err(format!(
-            "No `## <list name>` headings found in '{}'. Is this a pre-0.5 oppenheimer board file?",
+            "No `## <list name>` headings found in '{}'. Is this a pre-0.6 oppenheimer board file?",
             source.display()
         ));
     }
@@ -236,7 +236,7 @@ fn lex(raw: &str) -> Vec<Ln> {
             continue;
         }
         // The `# Project Name` title, deeper headings and any prose the
-        // file happens to carry are not part of the board - the pre-0.5
+        // file happens to carry are not part of the board - the pre-0.6
         // parser ignored them too.
         if trimmed.starts_with('#') {
             continue;
