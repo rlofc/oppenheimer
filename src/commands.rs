@@ -60,11 +60,21 @@ pub struct ChangeTextCommand {
 
 impl Command for ChangeTextCommand {
     fn apply(&mut self, context: &mut Context) {
-        context.board.lists[self.list].items[self.item].text = self.new.clone();
+        let item = &mut context.board.lists[self.list].items[self.item];
+        // Guarded so that reverting a cancelled (no-op) edit - old == new -
+        // doesn't spuriously mark the item dirty/modified.
+        if item.text != self.new {
+            item.text = self.new.clone();
+            item.touch();
+        }
         self.bookmark.select(context.board);
     }
     fn revert(&mut self, context: &mut Context) {
-        context.board.lists[self.list].items[self.item].text = self.old.clone();
+        let item = &mut context.board.lists[self.list].items[self.item];
+        if item.text != self.old {
+            item.text = self.old.clone();
+            item.touch();
+        }
         self.bookmark.select(context.board);
     }
 }
@@ -72,7 +82,11 @@ impl Command for ChangeTextCommand {
 impl StagedCommand for ChangeTextCommand {
     fn finalize(&mut self, board: &mut Board) -> bool {
         self.new = board.lists[self.list].items[self.item].text.clone();
-        self.new != self.old
+        let changed = self.new != self.old;
+        if changed {
+            board.lists[self.list].items[self.item].touch();
+        }
+        changed
     }
     fn to_cmd(&self) -> Box<dyn Command> {
         Box::new(self.clone())
@@ -115,7 +129,14 @@ impl Command for DeleteListCommand {
         self.bookmark.select(context.board);
     }
     fn revert(&mut self, context: &mut Context) {
-        context.board.lists.insert(self.list, self.value.clone());
+        let mut restored = self.value.clone();
+        // The list's task files were removed by the delete's orphan-sweep
+        // on the previous save; force them all to be rewritten now that
+        // the list is back.
+        for item in restored.items.iter_mut() {
+            item.mark_dirty();
+        }
+        context.board.lists.insert(self.list, restored);
         if let Some(current_list) = context.board.current_list_mut() {
             current_list.clear_selection();
         }
@@ -144,9 +165,11 @@ pub struct AddItemCommand {
 
 impl Command for AddItemCommand {
     fn apply(&mut self, context: &mut Context) {
-        context.board.lists[self.list]
-            .items
-            .insert(self.item, self.value.clone());
+        let list = &mut context.board.lists[self.list];
+        list.items.insert(self.item, self.value.clone());
+        // Only reached on redo; the item's file may have been removed by
+        // the undo's orphan-sweep, so force it to be rewritten.
+        list.items[self.item].mark_dirty();
         self.bookmark.select(context.board);
     }
     fn revert(&mut self, context: &mut Context) {
@@ -157,6 +180,7 @@ impl Command for AddItemCommand {
 
 impl StagedCommand for AddItemCommand {
     fn finalize(&mut self, board: &mut Board) -> bool {
+        board.lists[self.list].items[self.item].touch();
         self.value = board.lists[self.list].items[self.item].clone();
         !self.value.text.is_empty()
     }
@@ -179,9 +203,11 @@ impl Command for DeleteItemCommand {
         context.board.lists[self.list].set_selection();
     }
     fn revert(&mut self, context: &mut Context) {
-        context.board.lists[self.list]
-            .items
-            .insert(self.item, self.value.clone());
+        let list = &mut context.board.lists[self.list];
+        list.items.insert(self.item, self.value.clone());
+        // The item's file was removed by the delete's orphan-sweep on the
+        // previous save; force it to be rewritten now that it's back.
+        list.items[self.item].mark_dirty();
         self.bookmark.select(context.board);
     }
 }
@@ -236,7 +262,14 @@ impl Command for MoveItemCommand {
     fn apply(&mut self, context: &mut Context) {
         let current_list = &mut context.board.lists[self.from_list];
         if let Some(item) = current_list.items.get(self.from_index).cloned() {
-            current_list.remove_item(self.from_index);
+            current_list.items.remove(self.from_index);
+            // Leave the list we're moving out of with a sensible selection
+            // near where the moved item was, instead of resetting to the
+            // first item - `remove_item` always clears to none, which
+            // `set_selection` then defaults to index 0.
+            current_list.set_selection_index(self.from_index.saturating_sub(1));
+            current_list.set_selection();
+
             context.board.current_list = Some(self.to_list);
             let current_list = &mut context.board.lists[self.to_list];
             if self.to_index < current_list.items.len() {
@@ -247,6 +280,9 @@ impl Command for MoveItemCommand {
                 current_list.set_selection_index(current_list.items.len().saturating_sub(1));
             }
             self.to_index = current_list.selected_item_index.unwrap();
+            // List membership lives only in board.toml, which every save
+            // writes fresh regardless - the task file itself doesn't need
+            // to be touched/rewritten just because the item moved lists.
             current_list.set_selection();
         }
     }
@@ -254,6 +290,11 @@ impl Command for MoveItemCommand {
         let current_list = &mut context.board.lists[self.to_list];
         if let Some(item) = current_list.items.get(self.to_index).cloned() {
             current_list.items.remove(self.to_index);
+            // Same as in apply: leave the list we're undoing the move out
+            // of with a sensible nearby selection, not a stale/reset one.
+            current_list.set_selection_index(self.to_index.saturating_sub(1));
+            current_list.set_selection();
+
             context.board.current_list = Some(self.from_list);
             let current_list = &mut context.board.lists[self.from_list];
             current_list.items.insert(self.from_index, item);
@@ -316,9 +357,9 @@ impl Command for CutItemCommand {
         context.clipboard = Some(self.value.text.clone());
     }
     fn revert(&mut self, context: &mut Context) {
-        context.board.lists[self.list]
-            .items
-            .insert(self.item, self.value.clone());
+        let list = &mut context.board.lists[self.list];
+        list.items.insert(self.item, self.value.clone());
+        list.items[self.item].mark_dirty();
         self.bookmark.select(context.board);
         context.clipboard = self.last_clipboard.clone();
     }

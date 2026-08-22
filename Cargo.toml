@@ -11,13 +11,15 @@ readme = "./README.md"
 
 [dependencies]
 crossterm = "0.29"
-markdown = "=1.0.0-alpha.22"
 ratatui = "0.30"
 ratatui-textarea = "0.9"
 textwrap = "0.16.1"
 confy = "1.0.0"
 serde = "^1.0"
 serde_derive = "^1.0"
+toml = "1.1.4"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "std"] }
+arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control"] }
 
 [profile.release-minified]
 inherits = "release"

@@ -17,6 +17,11 @@ pub struct Board {
     pub lists: Vec<BoardList>,
     pub current_list: Option<usize>,
     pub filter: String,
+    /// A search term to keep bolding matches for, after the filter that
+    /// narrowed the list down to them has been cleared (i.e. the search
+    /// was committed with Enter rather than cancelled with Esc). Cleared
+    /// on the next Esc, or when a new search starts.
+    pub highlight: String,
     pub config: BoardConfig,
     pub column_title_areas: Vec<Rect>,
     pub column_item_areas: Vec<Rect>,
@@ -68,7 +73,7 @@ impl Board {
         }
     }
 
-    fn render_items(&'_ self, list: usize) -> Vec<ListItem<'_>> {
+    fn render_items(&'_ self, list: usize, area_height: usize) -> Vec<ListItem<'_>> {
         let is_dimmable = {
             let dim_tailing_items = self.config.dim_tailing_items;
             let focused_list = self.current_list.unwrap_or(list + 1) == list;
@@ -84,23 +89,130 @@ impl Board {
             }
         };
 
+        let highlight = self.highlight.to_lowercase();
+        let filter = self.filter.to_lowercase();
+
         let column_width = self.lists[list].width as usize;
         let max_index = if Some(list) == self.current_list {
             self.editing_item_index.unwrap_or(usize::MAX)
         } else {
             usize::MAX
         };
-
+        let number_width = self.visible_item_number_width(list, column_width, area_height);
         self.lists[list]
             .items
             .iter()
             .enumerate()
             .filter(|(i, _)| *i <= max_index)
-            .filter(|(_, i)| i.text.to_lowercase().contains(&self.filter.to_lowercase()))
+            .filter(|(_, i)| i.searchable_text().to_lowercase().contains(&filter))
             .map(|(index, i)| {
-                i.render(index, column_width, is_dimmable(index), &self.config.styles)
+                let is_highlighted = !highlight.is_empty()
+                    && i.searchable_text().to_lowercase().contains(&highlight);
+                i.render(
+                    index,
+                    number_width,
+                    column_width,
+                    is_dimmable(index),
+                    is_highlighted,
+                    &self.config.styles,
+                )
             })
             .collect()
+    }
+
+    /// How many digits the item-number fragment (`[#N]`) in the header
+    /// line should be zero-padded to, so it stays aligned across every
+    /// item currently scrolled into view - based on the highest ordinal
+    /// (1-based) among the items actually visible, not the list's total
+    /// item count.
+    fn visible_item_number_width(
+        &self,
+        list: usize,
+        column_width: usize,
+        area_height: usize,
+    ) -> usize {
+        let items_len = self.lists[list].items.len();
+        if items_len == 0 {
+            return 1;
+        }
+        let (_, last_visible_index) =
+            self.visible_item_bounds(list, column_width, area_height);
+        let last_index = last_visible_index.saturating_sub(1).min(items_len - 1);
+        (last_index + 1).to_string().len()
+    }
+
+    /// Replicates ratatui's `List::get_items_bounds` (the algorithm it
+    /// uses internally, in `render_ref`, to decide which items fit in the
+    /// area and to keep the selected item scrolled into view) so the
+    /// item-number width above can be computed to match, using the same
+    /// per-item row-height accounting (`wrapped lines + header + trailing
+    /// blank`) used elsewhere for cursor placement. `list.state`'s stored
+    /// offset can be one frame stale (it's only corrected by ratatui
+    /// itself during rendering, which runs after this), but that's fine:
+    /// this uses it only as the same starting point ratatui itself would,
+    /// then applies the same force-inclusion-of-selected correction, so
+    /// the result matches what actually gets drawn this frame. Returns
+    /// `(first_visible_index, last_visible_index)`, where the upper bound
+    /// is exclusive - i.e. rendered items are `first..last`.
+    fn visible_item_bounds(
+        &self,
+        list: usize,
+        column_width: usize,
+        area_height: usize,
+    ) -> (usize, usize) {
+        let board_list = &self.lists[list];
+        let heights: Vec<usize> = board_list
+            .items
+            .iter()
+            .map(|item| {
+                let (s, o) = textwrap::unfill(&item.text);
+                let wrapped_text =
+                    textwrap::wrap(&s, wrapping_presets(o.width(column_width - 1)));
+                wrapped_text.len() + 1 + 1
+            })
+            .collect();
+        let last_valid_index = heights.len() - 1;
+        let offset = board_list.state.borrow().offset().min(last_valid_index);
+
+        let mut first_visible_index = offset;
+        let mut last_visible_index = offset;
+        let mut height_from_offset = 0usize;
+        for &height in heights.iter().skip(offset) {
+            if height_from_offset + height > area_height {
+                break;
+            }
+            height_from_offset += height;
+            last_visible_index += 1;
+        }
+
+        // `scroll_padding` is left at its default (0) in `render_list`, in
+        // which case ratatui's `apply_scroll_padding_to_selected_index`
+        // always resolves to the selected index itself.
+        let index_to_display = board_list
+            .selected_item_index
+            .map(|s| s.min(last_valid_index))
+            .unwrap_or(offset);
+
+        while index_to_display >= last_visible_index {
+            height_from_offset = height_from_offset.saturating_add(heights[last_visible_index]);
+            last_visible_index += 1;
+            while height_from_offset > area_height {
+                height_from_offset =
+                    height_from_offset.saturating_sub(heights[first_visible_index]);
+                first_visible_index += 1;
+            }
+        }
+        while index_to_display < first_visible_index {
+            first_visible_index -= 1;
+            height_from_offset = height_from_offset.saturating_add(heights[first_visible_index]);
+            while height_from_offset > area_height {
+                last_visible_index -= 1;
+                height_from_offset =
+                    height_from_offset.saturating_sub(heights[last_visible_index]);
+            }
+        }
+
+        (first_visible_index, last_visible_index)
     }
 
     pub fn get_selection_bookmark(&self) -> SelectionBookmark {
@@ -216,8 +328,26 @@ impl Board {
                     0
                 };
                 list.selected_item_index = Some(pos);
-                list.items.insert(pos, BoardItem::default());
+                list.items.insert(pos, BoardItem::new(""));
                 list.state.borrow_mut().select_next();
+                Box::new(AddItemCommand {
+                    list: current_list,
+                    item: pos,
+                    value: BoardItem::new(""),
+                    bookmark: self.get_selection_bookmark(),
+                }) as Box<dyn StagedCommand>
+            })
+            .or_else(|| None)
+    }
+
+    pub fn insert_item_before_current_selection(&mut self) -> Option<Box<dyn StagedCommand>> {
+        self.current_list
+            .map(|current_list| {
+                let list = &mut self.lists[current_list];
+                let pos = list.selected_item_index.unwrap_or(0);
+                list.selected_item_index = Some(pos);
+                list.items.insert(pos, BoardItem::new(""));
+                list.state.borrow_mut().select(Some(pos));
                 Box::new(AddItemCommand {
                     list: current_list,
                     item: pos,
@@ -414,13 +544,11 @@ impl Board {
         for j in first_item_index..selected {
             let text = &list.items[j].text;
             let (s, o) = textwrap::unfill(text);
-            let wrapped_text = textwrap::wrap(
-                &s,
-                o.break_words(false)
-                    .word_splitter(textwrap::WordSplitter::NoHyphenation)
-                    .width(column_width - 1),
-            );
-            offset_y += wrapped_text.len() as u16 + 1;
+            let wrapped_text = textwrap::wrap(&s, wrapping_presets(o.width(column_width - 1)));
+            // Every item renders a non-editable header line ([#N] [id]
+            // [CLAIMED] [created_at]) above its wrapped text, plus a
+            // trailing blank line; see BoardItem::render/header_line.
+            offset_y += wrapped_text.len() as u16 + 1 + 1;
         }
 
         let text = textarea.lines().join("\n");
@@ -433,9 +561,11 @@ impl Board {
         );
         let height = wrapped.len().max(1) as u16;
 
+        // The edited item's own header line always occupies row 0 of its
+        // block, pushing the editable text down by one row.
         Rect::new(
             item_area.x + 1,
-            item_area.y + offset_y,
+            item_area.y + offset_y + 1,
             column_width as u16 - 1,
             height,
         )
@@ -468,13 +598,27 @@ impl Board {
             !(focused_list && index == current_item || !dim_tailing_items || !list_exception)
         };
 
+        let number_width =
+            self.visible_item_number_width(list_idx, column_width, item_area.height as usize);
+        let highlight = self.highlight.to_lowercase();
+
         let mut cursor_y = textarea_rect.y + textarea_rect.height;
 
         for j in (selected + 1)..list.items.len() {
             if j < first_item_index {
                 continue;
             }
-            let styled_text = list.items[j].styled_text(j, column_width, is_dimmable(j), styles);
+            let item = &list.items[j];
+            let is_highlighted =
+                !highlight.is_empty() && item.searchable_text().to_lowercase().contains(&highlight);
+            let styled_text = item.styled_text(
+                j,
+                number_width,
+                column_width,
+                is_dimmable(j),
+                is_highlighted,
+                styles,
+            );
 
             for line in styled_text.lines.iter() {
                 if cursor_y >= item_area.y + item_area.height {
@@ -541,12 +685,21 @@ impl Board {
             .for_each(|(i, list)| list.width = self.column_item_areas[i + 1].width);
 
         for (i, list) in self.lists.iter().enumerate() {
+            let area = self.column_item_areas[i + 1];
+            // `render_items` borrows `list.state` internally (to size the
+            // item-number field to what's currently scrolled into view),
+            // so it must run - and that borrow release - before we take
+            // the `borrow_mut()` passed below; inlining both as call
+            // arguments would evaluate left-to-right and panic on a
+            // double borrow.
+            let items = self.render_items(i, area.height as usize);
             render_list(
                 frame,
-                self.column_item_areas[i + 1],
+                area,
                 &mut list.state.borrow_mut(),
-                self.render_items(i),
+                items,
                 &self.config.styles,
+                self.current_list == Some(i),
             );
         }
 
@@ -573,8 +726,17 @@ pub fn render_list(
     list_state: &mut ListState,
     modded_items: Vec<ListItem>,
     styles: &Styles,
+    is_focused: bool,
 ) {
-    let selected_type = Style::default().bg(styles.selected.bg);
+    // The list keeps tracking a selected index even while it isn't the
+    // focused one (e.g. to leave a sensible selection behind after moving
+    // an item out of it) - but only the focused list should actually show
+    // the selection highlight.
+    let selected_type = if is_focused {
+        Style::default().bg(styles.selected.bg)
+    } else {
+        Style::default()
+    };
     let list = List::new(modded_items)
         .style(Color::White)
         .highlight_style(selected_type);
@@ -757,12 +919,100 @@ mod tests {
     }
 
     #[test]
+    fn test_move_item_leaves_sensible_selection_in_source_list() {
+        let mut board = boards_with_two_short_lists();
+        // Select the last item in list 1 (index 2) and move it to list 2.
+        board.move_down();
+        board.move_down();
+        assert_eq!(board.get_current_selection_index(), 2);
+        let cmd = board.move_to_next_list(0);
+        cmd.unwrap().apply(&mut Context::from_board(&mut board));
+
+        // Navigating back to list 1, its selection should have landed near
+        // where we left it (the item just before the one that moved), not
+        // reset to the first item.
+        board.move_left();
+        assert_eq!(board.current_list_mut().unwrap().name, "list 1");
+        assert_eq!(board.get_current_selection_index(), 1);
+        assert_eq!(
+            board
+                .current_list_mut()
+                .unwrap()
+                .get_selected_item_text()
+                .unwrap(),
+            "list 1 item 2"
+        );
+    }
+
+    #[test]
     fn test_insert_new_item() {
         let mut board = board_with_empty_lists();
         let cmd = board.insert_item_to_current_list();
         cmd.unwrap().finalize(&mut board);
         assert_eq!(board.get_current_selection_index(), 0);
         assert_eq!(board.current_list_mut().unwrap().items.len(), 1);
+    }
+
+    #[test]
+    fn test_insert_item_before_selection() {
+        let mut board = board_with_a_short_list();
+        board.current_list_mut().unwrap().selected_item_index = Some(1);
+        let cmd = board.insert_item_before_current_selection();
+        cmd.unwrap().finalize(&mut board);
+        assert_eq!(board.get_current_selection_index(), 1);
+        let list = board.current_list_mut().unwrap();
+        assert_eq!(list.items.len(), 4);
+        assert_eq!(list.items[0].text, "item 1");
+        assert_eq!(list.items[1].text, "");
+        assert_eq!(list.items[2].text, "item 2");
+        assert_eq!(list.items[3].text, "item 3");
+    }
+
+    #[test]
+    fn test_insert_item_before_first_selection() {
+        let mut board = board_with_a_short_list();
+        let cmd = board.insert_item_before_current_selection();
+        cmd.unwrap().finalize(&mut board);
+        assert_eq!(board.get_current_selection_index(), 0);
+        let list = board.current_list_mut().unwrap();
+        assert_eq!(list.items.len(), 4);
+        assert_eq!(list.items[0].text, "");
+        assert_eq!(list.items[1].text, "item 1");
+    }
+
+    fn board_with_n_items(n: usize, selected: usize) -> Board {
+        Board {
+            lists: vec![BoardList {
+                items: (0..n)
+                    .map(|i| BoardItem::new(&format!("item {i}")))
+                    .collect(),
+                selected_item_index: Some(selected),
+                ..Default::default()
+            }],
+            current_list: Some(0),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_item_number_width_matches_visible_range_not_total_items() {
+        let board = board_with_n_items(20, 9);
+        // Each item ("item N") wraps to a single line within this width,
+        // so its rendered height is 1 (title) + 1 (header) + 1 (trailing
+        // blank) = 3 rows; an area 9 rows tall fits 3 items at a time.
+        // Selecting index 9 (the 10th item) forces the view to scroll
+        // down to include it, landing on items 8-10 (1-based) - so the
+        // number field should be 2 digits wide, not 2 digits for "20".
+        assert_eq!(board.visible_item_number_width(0, 20, 9), 2);
+    }
+
+    #[test]
+    fn test_item_number_width_stays_single_digit_when_visible_range_is_small() {
+        let board = board_with_n_items(20, 0);
+        // Selection is at the top, so the view stays at the start of the
+        // list - only items 1-3 are visible, so a single digit suffices
+        // even though the list has 20 items total.
+        assert_eq!(board.visible_item_number_width(0, 20, 9), 1);
     }
 
     #[test]

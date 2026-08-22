@@ -1,0 +1,20 @@
+[[list]]
+name = "backlog"
+items = [
+    "ol9yad16",
+    "4rwe4hxl",
+    "7wdmsh99",
+    "0w5ymkf6",
+]
+
+[[list]]
+name = "staged"
+items = []
+
+[[list]]
+name = "in-progress"
+items = []
+
+[[list]]
+name = "done"
+items = []

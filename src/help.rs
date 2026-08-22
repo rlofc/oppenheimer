@@ -29,9 +29,14 @@ pub fn show_help_popup(frame: &mut Frame) {
         .border_style(Style::default().fg(Color::White).bg(Color::Black));
 
     let keybindings = vec![
-        ("o", "Add new item to the current list"),
+        ("o", "Add new item after the current selection"),
+        ("Shift-o", "Add new item before the current selection"),
         ("d", "Delete selected item"),
         ("Enter", "Edit current item"),
+        ("v", "View item (j/k scroll, Esc/q close)"),
+        ("e", "Edit item's file in external editor"),
+        ("c", "Copy selected item's id to clipboard"),
+        ("Shift-c", "Copy item's title with tags and id"),
         ("Ctrl-o", "Add new list to the current board"),
         ("Ctrl-d", "Delete the current list"),
         ("Space", "Toggle current item strikethrough"),

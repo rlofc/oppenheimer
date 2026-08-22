@@ -1,14 +1,66 @@
 use ratatui::style::Color;
 use serde_derive::{Deserialize, Serialize};
 
-#[derive(Default, Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct BoardConfig {
     #[serde(default)]
     pub dim_tailing_items: bool,
     #[serde(default)]
     pub path_separator: PathSeparator,
+    #[serde(default = "default_viewer_command")]
+    pub viewer_command: String,
+    /// Whether the `v` viewer popup omits the task file's TOML metadata
+    /// block, showing only the title and content.
+    #[serde(default = "default_true")]
+    pub viewer_omit_metadata: bool,
+    /// Whether the `v` viewer popup omits the title bar the app draws on
+    /// the popup's border.
+    #[serde(default = "default_true")]
+    pub viewer_omit_header: bool,
+    /// Command used by `e` to open the selected task's file for editing.
+    /// Given the task file's path as its final argument. Expected to
+    /// return immediately without taking over the terminal (e.g. by
+    /// reusing an already-open window/frame) - not run as a foreground
+    /// terminal handoff, unlike a blocking terminal editor.
+    #[serde(default = "default_editor_command")]
+    pub editor_command: String,
     #[serde(default, rename = "Styles")]
     pub styles: Styles,
+}
+
+fn default_viewer_command() -> String {
+    // `--ansi` is needed because the command's output is captured through
+    // a pipe, not a real terminal: mdcat's terminal detection would
+    // otherwise fall back to plain text and the popup would lose all of
+    // its colors.
+    "mdcat --ansi --theme catppuccin-mocha".to_string()
+}
+
+fn default_editor_command() -> String {
+    // Opens the file in an already-running Emacs server (`emacs
+    // --daemon`/`(server-start)`), reusing its existing window/frame
+    // rather than creating a new one; `-n` returns immediately instead of
+    // waiting for the buffer to be closed. Requires a server to already
+    // be running.
+    "emacsclient -n".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for BoardConfig {
+    fn default() -> Self {
+        BoardConfig {
+            dim_tailing_items: false,
+            path_separator: PathSeparator::default(),
+            viewer_command: default_viewer_command(),
+            viewer_omit_metadata: true,
+            viewer_omit_header: true,
+            editor_command: default_editor_command(),
+            styles: Styles::default(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -35,6 +87,15 @@ pub struct Styles {
     pub fringe_on: Style,
     pub fringe_off: Style,
     pub selected: Style,
+    /// Background for items matching a committed search (see the `/` key),
+    /// applied per-span alongside their normal foreground colors and bold,
+    /// so tags/fringe stay legible rather than being overridden.
+    #[serde(default = "default_highlight_bg", with = "color_serde")]
+    pub highlight_bg: Color,
+}
+
+fn default_highlight_bg() -> Color {
+    Color::Indexed(24)
 }
 
 impl Default for Styles {
@@ -51,6 +112,7 @@ impl Default for Styles {
                 fg: Color::default(),
                 bg: Color::Indexed(235),
             },
+            highlight_bg: default_highlight_bg(),
         }
     }
 }
