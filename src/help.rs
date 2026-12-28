@@ -1,8 +1,8 @@
 use ratatui::{
+    Frame,
     layout::{Alignment, Constraint, Flex, Layout, Rect},
     style::{Color, Style, Stylize},
     widgets::{Block, Borders, Clear, Padding, Paragraph},
-    Frame,
 };
 
 pub fn show_help_popup(frame: &mut Frame) {

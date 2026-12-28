@@ -1,10 +1,8 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-/// Parses text containing ANSI SGR (color/style) escape codes into styled
-/// ratatui lines. Other CSI sequences (cursor movement, clear screen, ...)
-/// are silently dropped since captured, non-interactive command output
-/// shouldn't rely on them.
+/// Turns color and style codes into ratatui styles. Other escape codes are
+/// dropped, since captured output has no cursor or screen to control.
 pub fn parse(bytes: &[u8]) -> Vec<Line<'static>> {
     let text = String::from_utf8_lossy(bytes);
     let chars: Vec<char> = text.chars().collect();
@@ -59,11 +57,8 @@ fn flush_span(buf: &mut String, spans: &mut Vec<Span<'static>>, style: Style) {
     }
 }
 
-/// Strips trailing whitespace from a line's spans. Many terminal-styled
-/// tools (e.g. glow) pad "blank" lines with trailing spaces for their own
-/// background-color box styling; left in place, those padded lines can be
-/// wider than our popup and get word-wrapped into an extra, visually
-/// blank row - showing up as a spurious doubled blank line.
+/// Tools like glow pad blank lines past the viewer's width. That padding would
+/// wrap into an extra blank row.
 fn trim_trailing_whitespace(spans: &mut Vec<Span<'static>>) {
     while let Some(last) = spans.last() {
         if last.content.trim_end().is_empty() {
@@ -111,7 +106,11 @@ fn apply_sgr(mut style: Style, params: &str) -> Style {
                     Some(5) => {
                         if let Some(&idx) = nums.get(k + 2) {
                             let color = Color::Indexed(idx.clamp(0, 255) as u8);
-                            style = if is_fg { style.fg(color) } else { style.bg(color) };
+                            style = if is_fg {
+                                style.fg(color)
+                            } else {
+                                style.bg(color)
+                            };
                             k += 2;
                         }
                     }
@@ -124,7 +123,11 @@ fn apply_sgr(mut style: Style, params: &str) -> Style {
                                 g.clamp(0, 255) as u8,
                                 b.clamp(0, 255) as u8,
                             );
-                            style = if is_fg { style.fg(color) } else { style.bg(color) };
+                            style = if is_fg {
+                                style.fg(color)
+                            } else {
+                                style.bg(color)
+                            };
                             k += 4;
                         }
                     }
@@ -173,11 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn test_trailing_whitespace_is_trimmed() {
-        // A "blank" line padded with trailing spaces (as glow's box styling
-        // does) should collapse to a genuinely empty line, not a wide
-        // whitespace-only one that would later get word-wrapped into an
-        // extra row.
+    fn test_a_blank_line_padded_with_spaces_becomes_empty() {
         let lines = parse(b"heading\n                                                                                                      \nbody");
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].width(), "heading".len());
@@ -196,7 +195,12 @@ mod tests {
         let lines = parse(b"\x1b[1;31mhello\x1b[0m plain");
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].spans[0].content, "hello");
-        assert!(lines[0].spans[0].style.add_modifier.contains(Modifier::BOLD));
+        assert!(
+            lines[0].spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
         assert_eq!(lines[0].spans[0].style.fg, Some(Color::Red));
         assert_eq!(lines[0].spans[1].content, " plain");
         assert_eq!(lines[0].spans[1].style.fg, None);

@@ -1,4 +1,4 @@
-use crate::{board::Board, BoardItem, BoardList};
+use crate::{BoardItem, BoardList, board::Board};
 
 #[derive(Clone)]
 pub struct SelectionBookmark {
@@ -61,8 +61,7 @@ pub struct ChangeTextCommand {
 impl Command for ChangeTextCommand {
     fn apply(&mut self, context: &mut Context) {
         let item = &mut context.board.lists[self.list].items[self.item];
-        // Guarded so that reverting a cancelled (no-op) edit - old == new -
-        // doesn't spuriously mark the item dirty/modified.
+        // A cancelled edit is reverted too, and must not count as a change.
         if item.text != self.new {
             item.text = self.new.clone();
             item.touch();
@@ -130,9 +129,6 @@ impl Command for DeleteListCommand {
     }
     fn revert(&mut self, context: &mut Context) {
         let mut restored = self.value.clone();
-        // The list's task files were removed by the delete's orphan-sweep
-        // on the previous save; force them all to be rewritten now that
-        // the list is back.
         for item in restored.items.iter_mut() {
             item.mark_dirty();
         }
@@ -140,7 +136,6 @@ impl Command for DeleteListCommand {
         if let Some(current_list) = context.board.current_list_mut() {
             current_list.clear_selection();
         }
-        // board.current_list = Some(self.list);
         self.bookmark.select(context.board);
     }
 }
@@ -167,8 +162,7 @@ impl Command for AddItemCommand {
     fn apply(&mut self, context: &mut Context) {
         let list = &mut context.board.lists[self.list];
         list.items.insert(self.item, self.value.clone());
-        // Only reached on redo; the item's file may have been removed by
-        // the undo's orphan-sweep, so force it to be rewritten.
+        // The undo before this redo removed the task's file, so write it again.
         list.items[self.item].mark_dirty();
         self.bookmark.select(context.board);
     }
@@ -205,8 +199,7 @@ impl Command for DeleteItemCommand {
     fn revert(&mut self, context: &mut Context) {
         let list = &mut context.board.lists[self.list];
         list.items.insert(self.item, self.value.clone());
-        // The item's file was removed by the delete's orphan-sweep on the
-        // previous save; force it to be rewritten now that it's back.
+        // The save after the delete removed the task's file, so write it again.
         list.items[self.item].mark_dirty();
         self.bookmark.select(context.board);
     }
@@ -263,10 +256,7 @@ impl Command for MoveItemCommand {
         let current_list = &mut context.board.lists[self.from_list];
         if let Some(item) = current_list.items.get(self.from_index).cloned() {
             current_list.items.remove(self.from_index);
-            // Leave the list we're moving out of with a sensible selection
-            // near where the moved item was, instead of resetting to the
-            // first item - `remove_item` always clears to none, which
-            // `set_selection` then defaults to index 0.
+            // Selects the task above the moved one, instead of the first in the list.
             current_list.set_selection_index(self.from_index.saturating_sub(1));
             current_list.set_selection();
 
@@ -280,9 +270,8 @@ impl Command for MoveItemCommand {
                 current_list.set_selection_index(current_list.items.len().saturating_sub(1));
             }
             self.to_index = current_list.selected_item_index.unwrap();
-            // List membership lives only in board.toml, which every save
-            // writes fresh regardless - the task file itself doesn't need
-            // to be touched/rewritten just because the item moved lists.
+            // The item isn't marked dirty, since only board.toml says which list
+            // it's in.
             current_list.set_selection();
         }
     }
@@ -290,8 +279,6 @@ impl Command for MoveItemCommand {
         let current_list = &mut context.board.lists[self.to_list];
         if let Some(item) = current_list.items.get(self.to_index).cloned() {
             current_list.items.remove(self.to_index);
-            // Same as in apply: leave the list we're undoing the move out
-            // of with a sensible nearby selection, not a stale/reset one.
             current_list.set_selection_index(self.to_index.saturating_sub(1));
             current_list.set_selection();
 

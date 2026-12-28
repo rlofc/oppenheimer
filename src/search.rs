@@ -1,8 +1,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
+    Frame,
     layout::{Position, Rect},
     widgets::{Clear, Paragraph},
-    Frame,
 };
 use ratatui_textarea::{Input, Key, TextArea};
 
@@ -156,13 +156,13 @@ impl SearchController {
         frame.render_widget(Clear, area);
         let ratatui_textarea::DataCursor(_, col) = self.textarea.cursor();
         frame.render_widget(
-            Paragraph::new(format!("/{}", self.textarea.lines().first().cloned().unwrap_or_default())),
+            Paragraph::new(format!(
+                "/{}",
+                self.textarea.lines().first().cloned().unwrap_or_default()
+            )),
             area,
         );
-        frame.set_cursor_position(Position::new(
-            1 + col as u16,
-            frame.area().height - 1,
-        ));
+        frame.set_cursor_position(Position::new(1 + col as u16, frame.area().height - 1));
     }
 
     pub fn reflect(&self, board: &Board) -> FilteredBoardView {
@@ -172,10 +172,7 @@ impl SearchController {
             let mut list_view: Vec<(usize, usize)> = Vec::new();
             let mut partial_index: usize = 0;
             for (index, i) in l.items.iter().enumerate() {
-                if i.text
-                    .to_lowercase()
-                    .contains(&search_text.to_lowercase())
-                {
+                if i.text.to_lowercase().contains(&search_text.to_lowercase()) {
                     list_view.push((partial_index, index));
                     partial_index += 1;
                 }

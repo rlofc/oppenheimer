@@ -1,19 +1,9 @@
-//! Migration from the pre-0.6 single-file board format to the 0.6 board
-//! folder.
-//!
-//! Up to 0.5.x a whole board - lists, tasks, and any nested sub-boards -
-//! lived in one markdown file: `## <list name>` headings for the lists,
-//! `- [ ]`/`- [x]` bullets for the tasks, and a nested bare bullet under a
-//! task naming a list of its sub-board, recursively. 0.6 stores each task
-//! as its own `<id>.md` file with a `board.toml` recording list membership
-//! and order, so the old file has to be read once and written back out in
-//! the new shape.
+//! Turns a board from before 0.6, a single markdown file, into a board folder.
 
 use std::path::Path;
 
 use crate::{App, Board, BoardItem, BoardList};
 
-/// What a migration ended up producing, for reporting back to the user.
 #[derive(Debug)]
 pub struct MigrationSummary {
     pub lists: usize,
@@ -21,9 +11,6 @@ pub struct MigrationSummary {
     pub sub_boards: usize,
 }
 
-/// A list parsed out of the legacy file, before it's turned into board
-/// structures. Kept separate from `BoardList` so parsing stays a pure
-/// function over the file's text.
 #[derive(Debug, PartialEq)]
 struct ParsedList {
     name: String,
@@ -34,34 +21,25 @@ struct ParsedList {
 struct ParsedItem {
     text: String,
     done: bool,
-    /// The lists of this task's sub-board, empty when it has none.
-    lists: Vec<ParsedList>,
+    sub_board_lists: Vec<ParsedList>,
 }
 
-/// A single meaningful line of the legacy file, with the leading
-/// whitespace already measured. Blank lines, the `# Project Name` title
-/// and anything that isn't a heading or a bullet are dropped during
-/// lexing, matching what the pre-0.6 markdown parser ignored.
-struct Ln {
-    /// 1-based line number in the source file, for error messages.
+struct BoardLine {
     number: usize,
     indent: isize,
-    kind: Kind,
+    kind: LineKind,
 }
 
-enum Kind {
-    /// `## <name>` - a list of the root board.
-    Heading(String),
-    /// `- [ ] <text>` or `- [x] <text>` - a task.
+enum LineKind {
+    /// `## <name>`
+    RootList(String),
+    /// `- [ ] <text>` or `- [x] <text>`
     Task { done: bool, text: String },
-    /// `- <name>` - a list of the enclosing task's sub-board.
-    Bullet(String),
+    /// `- <name>`, indented under a task
+    SubBoardList(String),
 }
 
-/// Reads the legacy board file at `source` and writes it back out as a
-/// 0.6 board folder at `target`. `target` must not exist yet - it's
-/// created only once the whole file has been parsed, so a malformed
-/// source leaves nothing behind.
+/// Parses the whole source first, so a malformed one leaves nothing behind.
 pub fn migrate(source: &Path, target: &Path) -> Result<MigrationSummary, String> {
     if target.exists() {
         return Err(format!(
@@ -107,9 +85,9 @@ fn summarize(lists: &[ParsedList]) -> MigrationSummary {
     for list in lists {
         for item in &list.items {
             summary.tasks += 1;
-            if !item.lists.is_empty() {
+            if !item.sub_board_lists.is_empty() {
                 summary.sub_boards += 1;
-                let sub = summarize(&item.lists);
+                let sub = summarize(&item.sub_board_lists);
                 summary.lists += sub.lists;
                 summary.tasks += sub.tasks;
                 summary.sub_boards += sub.sub_boards;
@@ -119,9 +97,8 @@ fn summarize(lists: &[ParsedList]) -> MigrationSummary {
     summary
 }
 
-/// Appends a board built from `parsed` to `boards` and returns its index
-/// in that arena, recursing for every task that has a sub-board. The
-/// first call lands at index 0, which is where `save_board` starts from.
+/// Adds the board ahead of its sub-boards and returns its index, so the root
+/// board gets index 0, where saving starts.
 fn build_board(boards: &mut Vec<Board>, parsed: Vec<ParsedList>) -> usize {
     let index = boards.len();
     boards.push(Board::default());
@@ -136,13 +113,12 @@ fn build_board(boards: &mut Vec<Board>, parsed: Vec<ParsedList>) -> usize {
             let mut item = BoardItem::new(&parsed_item.text);
             item.done = parsed_item.done;
             if item.done {
-                // The legacy format has no timestamps at all, so the best
-                // `closed_at` available is the migration time - same as
-                // the `created_at`/`modified_at` `BoardItem::new` just set.
+                // The old format has no dates, so the time of the migration has
+                // to do.
                 item.closed_at = item.modified_at;
             }
-            if !parsed_item.lists.is_empty() {
-                item.board = Some(build_board(boards, parsed_item.lists));
+            if !parsed_item.sub_board_lists.is_empty() {
+                item.board = Some(build_board(boards, parsed_item.sub_board_lists));
             }
             list.items.push(item);
         }
@@ -152,24 +128,25 @@ fn build_board(boards: &mut Vec<Board>, parsed: Vec<ParsedList>) -> usize {
     index
 }
 
+/// Below zero, since a root list's tasks aren't indented under it.
+const ROOT_LIST_INDENT: isize = -1;
+
 fn parse_legacy(raw: &str) -> Result<Vec<ParsedList>, String> {
-    let lns = lex(raw);
+    let board_lines = lex(raw);
     let mut lists = Vec::new();
     let mut i = 0;
-    while i < lns.len() {
-        match &lns[i].kind {
-            Kind::Heading(name) => {
+    while i < board_lines.len() {
+        match &board_lines[i].kind {
+            LineKind::RootList(name) => {
                 let name = name.clone();
                 i += 1;
-                // A root list's tasks sit at indent 0, so the base they
-                // have to out-indent is -1.
-                let items = parse_items(&lns, &mut i, -1);
+                let items = parse_items(&board_lines, &mut i, ROOT_LIST_INDENT);
                 lists.push(ParsedList { name, items });
             }
             _ => {
                 return Err(format!(
                     "Line {}: expected a `## <list name>` heading before any task bullet.",
-                    lns[i].number
+                    board_lines[i].number
                 ));
             }
         }
@@ -177,49 +154,48 @@ fn parse_legacy(raw: &str) -> Result<Vec<ParsedList>, String> {
     Ok(lists)
 }
 
-/// Consumes the run of task bullets indented deeper than `base`, together
-/// with each one's sub-board, and stops at the first line that belongs to
-/// an enclosing level.
-fn parse_items(lns: &[Ln], i: &mut usize, base: isize) -> Vec<ParsedItem> {
+fn parse_items(board_lines: &[BoardLine], i: &mut usize, parent_indent: isize) -> Vec<ParsedItem> {
     let mut items = Vec::new();
-    while *i < lns.len() {
-        let ln = &lns[*i];
-        let Kind::Task { done, text } = &ln.kind else {
+    while *i < board_lines.len() {
+        let line = &board_lines[*i];
+        let LineKind::Task { done, text } = &line.kind else {
             break;
         };
-        if ln.indent <= base {
+        if line.indent <= parent_indent {
             break;
         }
-        let (done, text, indent) = (*done, text.clone(), ln.indent);
+        let (done, text, indent) = (*done, text.clone(), line.indent);
         *i += 1;
-        let lists = parse_lists(lns, i, indent);
-        items.push(ParsedItem { text, done, lists });
+        let sub_board_lists = parse_lists(board_lines, i, indent);
+        items.push(ParsedItem {
+            text,
+            done,
+            sub_board_lists,
+        });
     }
     items
 }
 
-/// Consumes the run of bare bullets indented deeper than `base` - the
-/// lists of the sub-board belonging to the task that just ended.
-fn parse_lists(lns: &[Ln], i: &mut usize, base: isize) -> Vec<ParsedList> {
+fn parse_lists(board_lines: &[BoardLine], i: &mut usize, parent_indent: isize) -> Vec<ParsedList> {
     let mut lists = Vec::new();
-    while *i < lns.len() {
-        let ln = &lns[*i];
-        let Kind::Bullet(name) = &ln.kind else {
+    while *i < board_lines.len() {
+        let line = &board_lines[*i];
+        let LineKind::SubBoardList(name) = &line.kind else {
             break;
         };
-        if ln.indent <= base {
+        if line.indent <= parent_indent {
             break;
         }
-        let (name, indent) = (name.clone(), ln.indent);
+        let (name, indent) = (name.clone(), line.indent);
         *i += 1;
-        let items = parse_items(lns, i, indent);
+        let items = parse_items(board_lines, i, indent);
         lists.push(ParsedList { name, items });
     }
     lists
 }
 
-fn lex(raw: &str) -> Vec<Ln> {
-    let mut lns = Vec::new();
+fn lex(raw: &str) -> Vec<BoardLine> {
+    let mut board_lines = Vec::new();
     for (offset, line) in raw.lines().enumerate() {
         let number = offset + 1;
         let indent = indent_of(line);
@@ -228,16 +204,14 @@ fn lex(raw: &str) -> Vec<Ln> {
             continue;
         }
         if let Some(name) = trimmed.strip_prefix("## ") {
-            lns.push(Ln {
+            board_lines.push(BoardLine {
                 number,
                 indent,
-                kind: Kind::Heading(name.trim().to_string()),
+                kind: LineKind::RootList(name.trim().to_string()),
             });
             continue;
         }
-        // The `# Project Name` title, deeper headings and any prose the
-        // file happens to carry are not part of the board - the pre-0.6
-        // parser ignored them too.
+        // The title, deeper headings and other text aren't part of the board.
         if trimmed.starts_with('#') {
             continue;
         }
@@ -248,25 +222,23 @@ fn lex(raw: &str) -> Vec<Ln> {
             continue;
         };
         let rest = rest.trim();
-        let kind = match checkbox(rest) {
-            Some((done, text)) => Kind::Task {
+        let kind = match split_checkbox(rest) {
+            Some((done, text)) => LineKind::Task {
                 done,
                 text: text.to_string(),
             },
-            None => Kind::Bullet(rest.to_string()),
+            None => LineKind::SubBoardList(rest.to_string()),
         };
-        lns.push(Ln {
+        board_lines.push(BoardLine {
             number,
             indent,
             kind,
         });
     }
-    lns
+    board_lines
 }
 
-/// Splits a `[ ]`/`[x]` checkbox off the front of a bullet's text,
-/// returning the done state and whatever follows it.
-fn checkbox(rest: &str) -> Option<(bool, &str)> {
+fn split_checkbox(rest: &str) -> Option<(bool, &str)> {
     let (marker, text) = rest.split_at_checked(3)?;
     let done = match marker {
         "[ ]" => false,
@@ -325,21 +297,19 @@ mod tests {
         assert_eq!(lists[0].items.len(), 3);
         assert_eq!(lists[0].items[0].text, "Task 1");
         assert!(!lists[0].items[0].done);
-        assert!(lists[0].items[0].lists.is_empty());
+        assert!(lists[0].items[0].sub_board_lists.is_empty());
 
         assert_eq!(lists[0].items[1].text, "Task 2 with sub-items");
         assert!(lists[0].items[1].done);
-        let sub = &lists[0].items[1].lists;
+        let sub = &lists[0].items[1].sub_board_lists;
         assert_eq!(sub.len(), 1);
         assert_eq!(sub[0].name, "Sub-tasks");
         assert_eq!(sub[0].items.len(), 2);
         assert!(sub[0].items[0].done);
         assert!(!sub[0].items[1].done);
 
-        // The task following a sub-board belongs to the outer list again,
-        // not to the sub-board's list.
         assert_eq!(lists[0].items[2].text, "Task 3");
-        assert!(lists[0].items[2].lists.is_empty());
+        assert!(lists[0].items[2].sub_board_lists.is_empty());
 
         assert_eq!(lists[1].items.len(), 1);
         assert_eq!(lists[1].items[0].text, "Completed Task");
@@ -360,9 +330,9 @@ mod tests {
         assert_eq!(lists[0].items.len(), 2);
         assert_eq!(lists[0].items[1].text, "Back outside");
 
-        let middle = &lists[0].items[0].lists;
+        let middle = &lists[0].items[0].sub_board_lists;
         assert_eq!(middle[0].name, "Middle list");
-        let deepest = &middle[0].items[0].lists;
+        let deepest = &middle[0].items[0].sub_board_lists;
         assert_eq!(deepest[0].name, "Deepest list");
         assert_eq!(deepest[0].items[0].text, "Deepest task");
         assert!(deepest[0].items[0].done);
@@ -382,7 +352,7 @@ mod tests {
         let target = dir.join("my_project");
 
         let summary = migrate(&source, &target).unwrap();
-        assert_eq!(summary.lists, 3); // To Do, Done, Sub-tasks
+        assert_eq!(summary.lists, ["To Do", "Done", "Sub-tasks"].len());
         assert_eq!(summary.tasks, 6);
         assert_eq!(summary.sub_boards, 1);
 
@@ -390,8 +360,6 @@ mod tests {
         assert!(meta.contains("name = \"To Do\""), "{meta}");
         assert!(meta.contains("name = \"Done\""), "{meta}");
 
-        // Every task became its own `<id>.md`, and the one with a
-        // sub-board got a folder named with the same id next to it.
         let task_files: Vec<PathBuf> = fs::read_dir(&target)
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.path()))

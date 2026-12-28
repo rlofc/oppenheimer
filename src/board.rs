@@ -3,7 +3,6 @@ use crate::{
     config::{BoardConfig, Styles},
     list::*,
 };
-
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -17,10 +16,7 @@ pub struct Board {
     pub lists: Vec<BoardList>,
     pub current_list: Option<usize>,
     pub filter: String,
-    /// A search term to keep bolding matches for, after the filter that
-    /// narrowed the list down to them has been cleared (i.e. the search
-    /// was committed with Enter rather than cancelled with Esc). Cleared
-    /// on the next Esc, or when a new search starts.
+    /// The search whose matches stay bold after Enter commits it.
     pub highlight: String,
     pub config: BoardConfig,
     pub column_title_areas: Vec<Rect>,
@@ -120,11 +116,7 @@ impl Board {
             .collect()
     }
 
-    /// How many digits the item-number fragment (`[#N]`) in the header
-    /// line should be zero-padded to, so it stays aligned across every
-    /// item currently scrolled into view - based on the highest ordinal
-    /// (1-based) among the items actually visible, not the list's total
-    /// item count.
+    /// As many digits as the last number on screen has, not the last in the list.
     fn visible_item_number_width(
         &self,
         list: usize,
@@ -135,25 +127,13 @@ impl Board {
         if items_len == 0 {
             return 1;
         }
-        let (_, last_visible_index) =
-            self.visible_item_bounds(list, column_width, area_height);
+        let (_, last_visible_index) = self.visible_item_bounds(list, column_width, area_height);
         let last_index = last_visible_index.saturating_sub(1).min(items_len - 1);
         (last_index + 1).to_string().len()
     }
 
-    /// Replicates ratatui's `List::get_items_bounds` (the algorithm it
-    /// uses internally, in `render_ref`, to decide which items fit in the
-    /// area and to keep the selected item scrolled into view) so the
-    /// item-number width above can be computed to match, using the same
-    /// per-item row-height accounting (`wrapped lines + header + trailing
-    /// blank`) used elsewhere for cursor placement. `list.state`'s stored
-    /// offset can be one frame stale (it's only corrected by ratatui
-    /// itself during rendering, which runs after this), but that's fine:
-    /// this uses it only as the same starting point ratatui itself would,
-    /// then applies the same force-inclusion-of-selected correction, so
-    /// the result matches what actually gets drawn this frame. Returns
-    /// `(first_visible_index, last_visible_index)`, where the upper bound
-    /// is exclusive - i.e. rendered items are `first..last`.
+    /// Copies ratatui's `List::get_items_bounds`, to know which tasks are on
+    /// screen before they are drawn.
     fn visible_item_bounds(
         &self,
         list: usize,
@@ -166,9 +146,9 @@ impl Board {
             .iter()
             .map(|item| {
                 let (s, o) = textwrap::unfill(&item.text);
-                let wrapped_text =
-                    textwrap::wrap(&s, wrapping_presets(o.width(column_width - 1)));
-                wrapped_text.len() + 1 + 1
+                let wrapped_text = textwrap::wrap(&s, wrapping_presets(o.width(column_width - 1)));
+                let header_and_blank_rows = 2;
+                wrapped_text.len() + header_and_blank_rows
             })
             .collect();
         let last_valid_index = heights.len() - 1;
@@ -185,9 +165,7 @@ impl Board {
             last_visible_index += 1;
         }
 
-        // `scroll_padding` is left at its default (0) in `render_list`, in
-        // which case ratatui's `apply_scroll_padding_to_selected_index`
-        // always resolves to the selected index itself.
+        // ratatui adds `scroll_padding` here, which `render_list` leaves at 0.
         let index_to_display = board_list
             .selected_item_index
             .map(|s| s.min(last_valid_index))
@@ -207,8 +185,7 @@ impl Board {
             height_from_offset = height_from_offset.saturating_add(heights[first_visible_index]);
             while height_from_offset > area_height {
                 last_visible_index -= 1;
-                height_from_offset =
-                    height_from_offset.saturating_sub(heights[last_visible_index]);
+                height_from_offset = height_from_offset.saturating_sub(heights[last_visible_index]);
             }
         }
 
@@ -545,10 +522,8 @@ impl Board {
             let text = &list.items[j].text;
             let (s, o) = textwrap::unfill(text);
             let wrapped_text = textwrap::wrap(&s, wrapping_presets(o.width(column_width - 1)));
-            // Every item renders a non-editable header line ([#N] [id]
-            // [CLAIMED] [created_at]) above its wrapped text, plus a
-            // trailing blank line; see BoardItem::render/header_line.
-            offset_y += wrapped_text.len() as u16 + 1 + 1;
+            let header_and_blank_rows = 2;
+            offset_y += wrapped_text.len() as u16 + header_and_blank_rows;
         }
 
         let text = textarea.lines().join("\n");
@@ -561,12 +536,12 @@ impl Board {
         );
         let height = wrapped.len().max(1) as u16;
 
-        // The edited item's own header line always occupies row 0 of its
-        // block, pushing the editable text down by one row.
+        let fringe_width = 1;
+        let header_rows = 1;
         Rect::new(
-            item_area.x + 1,
-            item_area.y + offset_y + 1,
-            column_width as u16 - 1,
+            item_area.x + fringe_width,
+            item_area.y + offset_y + header_rows,
+            column_width as u16 - fringe_width,
             height,
         )
     }
@@ -686,12 +661,8 @@ impl Board {
 
         for (i, list) in self.lists.iter().enumerate() {
             let area = self.column_item_areas[i + 1];
-            // `render_items` borrows `list.state` internally (to size the
-            // item-number field to what's currently scrolled into view),
-            // so it must run - and that borrow release - before we take
-            // the `borrow_mut()` passed below; inlining both as call
-            // arguments would evaluate left-to-right and panic on a
-            // double borrow.
+            // `render_items` borrows `list.state` too, so it has to run before the
+            // `borrow_mut()` below.
             let items = self.render_items(i, area.height as usize);
             render_list(
                 frame,
@@ -728,10 +699,7 @@ pub fn render_list(
     styles: &Styles,
     is_focused: bool,
 ) {
-    // The list keeps tracking a selected index even while it isn't the
-    // focused one (e.g. to leave a sensible selection behind after moving
-    // an item out of it) - but only the focused list should actually show
-    // the selection highlight.
+    // A list without focus keeps its selected row, but doesn't show it.
     let selected_type = if is_focused {
         Style::default().bg(styles.selected.bg)
     } else {
@@ -921,16 +889,12 @@ mod tests {
     #[test]
     fn test_move_item_leaves_sensible_selection_in_source_list() {
         let mut board = boards_with_two_short_lists();
-        // Select the last item in list 1 (index 2) and move it to list 2.
         board.move_down();
         board.move_down();
         assert_eq!(board.get_current_selection_index(), 2);
         let cmd = board.move_to_next_list(0);
         cmd.unwrap().apply(&mut Context::from_board(&mut board));
 
-        // Navigating back to list 1, its selection should have landed near
-        // where we left it (the item just before the one that moved), not
-        // reset to the first item.
         board.move_left();
         assert_eq!(board.current_list_mut().unwrap().name, "list 1");
         assert_eq!(board.get_current_selection_index(), 1);
@@ -997,21 +961,13 @@ mod tests {
     #[test]
     fn test_item_number_width_matches_visible_range_not_total_items() {
         let board = board_with_n_items(20, 9);
-        // Each item ("item N") wraps to a single line within this width,
-        // so its rendered height is 1 (title) + 1 (header) + 1 (trailing
-        // blank) = 3 rows; an area 9 rows tall fits 3 items at a time.
-        // Selecting index 9 (the 10th item) forces the view to scroll
-        // down to include it, landing on items 8-10 (1-based) - so the
-        // number field should be 2 digits wide, not 2 digits for "20".
+        // Each task takes three rows, so nine rows fit three of them.
         assert_eq!(board.visible_item_number_width(0, 20, 9), 2);
     }
 
     #[test]
     fn test_item_number_width_stays_single_digit_when_visible_range_is_small() {
         let board = board_with_n_items(20, 0);
-        // Selection is at the top, so the view stays at the start of the
-        // list - only items 1-3 are visible, so a single digit suffices
-        // even though the list has 20 items total.
         assert_eq!(board.visible_item_number_width(0, 20, 9), 1);
     }
 

@@ -1,4 +1,4 @@
-// OPPENHEIMER - hierarchical lists boards for the atomic age
+// // OPPENHEIMER - hierarchical lists boards for the atomic age
 // ██████████████████████████████████████████████████████████████████
 // ██████████████████████████████████████████████████████████████████
 // ████████████████████████░░░░░░░░░░░░░░░░░░████████████████████████
@@ -63,6 +63,7 @@ mod board;
 mod commands;
 mod config;
 mod help;
+mod ids;
 mod list;
 mod migrate;
 mod search;
@@ -82,10 +83,8 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Padding, Paragraph, Wrap},
 };
 
-/// Loads a new task's initial content from `.templates/<name>.md` (or
-/// `.templates/default.md` when `name` is `None`), relative to the current
-/// directory. Falls back to the core default (no content) when the
-/// requested template file doesn't exist.
+/// Reads `.templates/<name>.md`, or `default.md` without a name. A missing
+/// template leaves the task empty.
 fn load_template(name: Option<&str>) -> String {
     let filename = match name {
         Some(name) => format!(".templates/{name}.md"),
@@ -109,7 +108,7 @@ Whenever you notice a new TODO, gap, bug, caveat, or any other actionable follow
 
 ## Command line options
 
-- `oppenheimer {board_name} add "title #tag1 #tag2"` - adds a new task to the board's first list and prints the full path of the new task file.
+- `oppenheimer {board_name} add "title #tag1 #tag2"` - adds a new task to the board and prints the full path of the new task file. The task lands in the board's "UNLISTED" list, for you or the user to file into a list later.
 - `oppenheimer {board_name} add "title" --template=name` - same, but seeds the task's content from `.templates/name.md` instead of `.templates/default.md`.
 - `oppenheimer {board_name} print` - prints one line per existing task: `id=... title="..." list="..." status=<OPEN|CLOSED> tags=... path="..."`. Read-only.
 - `oppenheimer {board_name} print --open` - same, but only OPEN (not done) tasks. Add `--list=name` to also restrict to a single list. Each line also reports `claimed=<agent-id>` (or `claimed=-` if unclaimed).
@@ -143,7 +142,7 @@ Before you actually start implementing, consider that the task may already be do
 
 ## Implementing a task
 
-Before creating a branch, make sure the task itself - the file at the path `claim`/`next` gave you, and its entry in `board.toml` - is committed on `master`. A worktree branches off `master` as it currently stands, so an uncommitted or freshly-added task won't exist there yet, and your implementation commit won't have a task file to attach its summary to. If it isn't committed, stop and ask the user to commit it before proceeding - don't commit it yourself on their behalf.
+Before creating a branch, make sure the task itself - the file at the path `claim`/`next` gave you, and its entry in `board.toml` - has a version with spec details committed on `master`. A worktree branches off `master` as it currently stands, so a missing task won't exist there yet, and your implementation commit won't have a task file to attach its summary to. If a committed version with a spec does not exist in master, stop and ask the user to commit it before proceeding - don't commit it yourself on their behalf.
 
 Do the actual implementation in a dedicated git worktree branched off `master`, not directly on your current branch, so the change stays isolated until it's reviewed:
 
@@ -176,10 +175,6 @@ Use it proactively, without being asked, whenever you notice: a TODO/FIXME left 
 Do not use this for the task you're actively completing right now - only for follow-up work you are not doing as part of the current change.
 "#;
 
-/// Installs the oppenheimer Claude Code skill at
-/// `.claude/skills/oppenheimer/SKILL.md`, relative to the current
-/// directory, teaching an agent to capture TODOs/gaps/caveats as tasks on
-/// `board_name`'s board via the `add`/`print` commands.
 fn install_skill(board_name: &str) -> Result<PathBuf, String> {
     let dir = PathBuf::from(".claude/skills/oppenheimer");
     std::fs::create_dir_all(&dir)
@@ -191,15 +186,11 @@ fn install_skill(board_name: &str) -> Result<PathBuf, String> {
         .map_err(|err| format!("Skill installed but failed to resolve its path: {err}"))
 }
 
-/// Escapes double quotes for embedding a value inside a `key="value"` field
-/// in `print`'s output.
 fn escape_quotes(value: &str) -> String {
     value.replace('"', "\\\"")
 }
 
-/// Extracts a task id from either a bare id or a path ending in `<id>.md`
-/// (i.e. anything `add`/`claim`/`print` return), as accepted by `claim`
-/// and `close`.
+/// Takes a bare id, or any path that ends in `<id>.md`.
 fn task_id_from_ref(task_ref: &str) -> Result<String, String> {
     let task_id = task_ref
         .rsplit(['/', '\\'])
@@ -239,9 +230,6 @@ const DEFAULT_TASK_TEMPLATE: &str = r#"## Story
   - desired outcome N>
 "#;
 
-/// Installs `.templates/default.md`, relative to the current directory,
-/// seeded with a Story/Specification (Gherkin) skeleton for new tasks to
-/// fill in. Leaves an existing `default.md` untouched.
 fn install_templates() -> Result<PathBuf, String> {
     let dir = PathBuf::from(".templates");
     std::fs::create_dir_all(&dir)
@@ -319,10 +307,6 @@ path first.
   it as done rather than assuming the tag is stale.
 "#;
 
-/// Installs the oppenheimer Claude Code slash commands (`/next`,
-/// `/specify`) at `.claude/commands/`, relative to the current directory,
-/// wired to `board_name`'s board. Returns the paths of every file
-/// written.
 fn install_commands(board_name: &str) -> Result<Vec<PathBuf>, String> {
     let dir = PathBuf::from(".claude/commands");
     std::fs::create_dir_all(&dir)
@@ -339,18 +323,15 @@ fn install_commands(board_name: &str) -> Result<Vec<PathBuf>, String> {
         std::fs::write(&path, content)
             .map_err(|err| format!("Failed to write command file '{filename}': {err}"))?;
         paths.push(
-            path.canonicalize()
-                .map_err(|err| format!("Command installed but failed to resolve its path: {err}"))?,
+            path.canonicalize().map_err(|err| {
+                format!("Command installed but failed to resolve its path: {err}")
+            })?,
         );
     }
     Ok(paths)
 }
 
-/// The number of rows `lines` occupies once word-wrapped to `width`
-/// columns - i.e. what `Paragraph::wrap` will actually render, which is
-/// what `Paragraph::scroll` scrolls by. `lines.len()` alone under-counts
-/// this whenever any line is wider than `width`, which understates how
-/// far the viewer popup is allowed to scroll.
+/// `Paragraph::scroll` counts wrapped rows, not lines.
 fn wrapped_row_count(lines: &[Line], width: u16) -> u16 {
     if width == 0 {
         return lines.len() as u16;
@@ -370,27 +351,27 @@ mod viewer_scroll_tests {
 
     #[test]
     fn test_wrapped_row_count_matches_line_count_when_nothing_wraps() {
-        let lines = vec![Line::from("short"), Line::from("also short"), Line::from("")];
+        let lines = vec![
+            Line::from("short"),
+            Line::from("also short"),
+            Line::from(""),
+        ];
         assert_eq!(wrapped_row_count(&lines, 80), 3);
     }
 
     #[test]
     fn test_wrapped_row_count_accounts_for_wide_lines() {
-        // A single 100-char-wide line viewed through a 40-col popup needs
-        // 3 rendered rows (100 / 40, rounded up), not 1.
         let lines = vec![Line::from("x".repeat(100))];
         assert_eq!(wrapped_row_count(&lines, 40), 3);
     }
 
     #[test]
     fn test_wrapped_row_count_can_exceed_visible_height_with_short_line_list() {
-        // This is the actual bug: a handful of long lines can need far more
-        // rendered rows than there are logical lines, so scroll clamping
-        // must be based on rendered rows, not `lines.len()`.
         let lines = vec![Line::from("y".repeat(200)); 5];
         let total_rows = wrapped_row_count(&lines, 40);
         assert!(total_rows > lines.len() as u16);
-        assert_eq!(total_rows, 25); // 5 lines * ceil(200/40) = 5 * 5
+        let rows_per_line = 200 / 40;
+        assert_eq!(total_rows, lines.len() as u16 * rows_per_line);
     }
 }
 
@@ -406,8 +387,6 @@ fn centered_rect(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
 
 const USAGE: &str = "Usage: oppenheimer <board_name> [add \"title #tag1 #tag2\" [--template=name] | print [--list=name] [--open] | claim <task_id_or_path> --id=<agent_id> | close --id=<task_id_or_path> | next [--list=name] | migrate <old_board.md> | install-skill | install-templates | install-commands]";
 
-/// How long the TUI waits for a keypress before doing an idle refresh of
-/// the active board from disk.
 const IDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 fn main() {
@@ -636,13 +615,8 @@ struct App {
     search: SearchController,
     view: FilteredBoardView,
     clipboard: Option<String>,
-    /// The OS clipboard handle, for the `c` (copy item id) key - distinct
-    /// from `clipboard` above, which is the app's own internal yank/paste
-    /// buffer. Lazily initialized and then kept alive for the rest of the
-    /// session: on X11 in particular, a `Clipboard` handle has to stay
-    /// alive to keep serving paste requests, so a fresh one created and
-    /// dropped on every keypress would appear to work but the copied text
-    /// would already be gone by the time it's pasted elsewhere.
+    /// Separate from `clipboard`, which holds what was yanked. Kept open, since
+    /// X11 drops the copied text once this is closed.
     system_clipboard: Option<arboard::Clipboard>,
     config: config::Config,
     edit_textarea: Option<TextArea<'static>>,
@@ -650,16 +624,9 @@ struct App {
     viewer_lines: Vec<Line<'static>>,
     viewer_scroll: u16,
     viewer_visible_height: u16,
-    /// Total rendered rows `viewer_lines` occupies once word-wrapped to the
-    /// popup's width - not the same as `viewer_lines.len()`, since
-    /// `Paragraph::scroll` scrolls by rendered row, not logical line, once
-    /// wrapping is enabled. Recomputed on every draw.
-    viewer_total_rows: u16,
-    /// Every task id this session has ever loaded or created, across the
-    /// whole board tree. Lets `merge_external_list_changes` tell "added by
-    /// another process" (never seen before) apart from "removed locally
-    /// this session" (seen before, deliberately no longer in memory) - both
-    /// look identical as a plain diff against current in-memory state.
+    viewer_wrapped_rows: u16,
+    /// Every task id this session has loaded or created, deleted ones included.
+    /// Another process added any task file whose id isn't here.
     known_task_ids: HashSet<String>,
 }
 
@@ -706,12 +673,8 @@ impl App {
             ..Default::default()
         };
         if board_dir.exists() {
-            if app.load_board_from_root() && persist_orphan_fix {
-                // Orphan tasks were found and folded into the "UNLISTED"
-                // list; persist that fix immediately rather than leaving it
-                // implicit until the next unrelated action saves. Skipped
-                // for read-only callers (e.g. `print`), which must not
-                // write anything.
+            let found_orphans = app.load_board_from_root();
+            if found_orphans && persist_orphan_fix {
                 app.save_board();
             }
         } else {
@@ -720,36 +683,23 @@ impl App {
         app
     }
 
-    /// Non-interactive: adds `title` as a new task to the first list of the
-    /// board at `board_dir`, saves it, and returns the new task file's path.
-    fn add_task(board_dir: PathBuf, title: &str, template: Option<&str>) -> Result<PathBuf, String> {
+    /// Leaves `board.toml` alone, so the task waits in "UNLISTED".
+    fn add_task(
+        board_dir: PathBuf,
+        title: &str,
+        template: Option<&str>,
+    ) -> Result<PathBuf, String> {
         if title.is_empty() {
             return Err("Task title cannot be empty.".to_string());
         }
 
-        let mut app = App::new(board_dir, false);
-        if app.boards[0].lists.is_empty() {
-            app.boards[0].lists.push(BoardList {
-                name: "Inbox".to_string(),
-                ..Default::default()
-            });
-        }
-
-        let mut item = BoardItem::new(title);
-        item.content = load_template(template);
-
-        app.boards[0].lists[0].items.insert(0, item);
-        app.save_board();
-
-        let id = app.boards[0].lists[0].items[0].id.clone();
-        let path = app.board_dir.join(format!("{id}.md"));
+        let id_config = App::load_config().ids;
+        let path = storage::write_new_task(&board_dir, title, load_template(template), &id_config)
+            .map_err(|err| format!("Failed to write the new task: {err}"))?;
         path.canonicalize()
             .map_err(|err| format!("Task saved but failed to resolve its path: {err}"))
     }
 
-    /// Non-interactive: marks the task identified by `task_ref` (its bare
-    /// id, or a path ending in `<id>.md` - e.g. what `add`/`print` return)
-    /// as claimed by `agent_id`, and returns the task file's full path.
     fn claim_task(board_dir: PathBuf, task_ref: &str, agent_id: &str) -> Result<PathBuf, String> {
         if agent_id.is_empty() {
             return Err("claim requires a non-empty --id=<agent_id>.".to_string());
@@ -760,7 +710,7 @@ impl App {
         let task_id = task_id_from_ref(task_ref)?;
 
         let mut app = App::new(board_dir, false);
-        let Some(item) = app.find_item_mut(&task_id) else {
+        let Some(item) = app.find_root_item_mut(&task_id) else {
             return Err(format!("No task with id '{task_id}' found on this board."));
         };
         item.claimed = Some(agent_id.to_string());
@@ -772,10 +722,7 @@ impl App {
             .map_err(|err| format!("Task claimed but failed to resolve its path: {err}"))
     }
 
-    /// Non-interactive: marks the task identified by `task_ref` (its bare
-    /// id, or a path ending in `<id>.md`) as done, and returns the task
-    /// file's full path. Idempotent - closing an already-closed task still
-    /// succeeds and returns its path without touching its file.
+    /// Closing a closed task succeeds, and leaves its file alone.
     fn close_task(board_dir: PathBuf, task_ref: &str) -> Result<PathBuf, String> {
         if !board_dir.exists() {
             return Err(format!("Board '{}' does not exist.", board_dir.display()));
@@ -783,7 +730,7 @@ impl App {
         let task_id = task_id_from_ref(task_ref)?;
 
         let mut app = App::new(board_dir, false);
-        let Some(item) = app.find_item_mut(&task_id) else {
+        let Some(item) = app.find_root_item_mut(&task_id) else {
             return Err(format!("No task with id '{task_id}' found on this board."));
         };
         if !item.done {
@@ -796,19 +743,14 @@ impl App {
             .map_err(|err| format!("Task closed but failed to resolve its path: {err}"))
     }
 
-    /// Finds the item with the given id anywhere in the root board's
-    /// lists (not recursing into cascading sub-boards).
-    fn find_item_mut(&mut self, task_id: &str) -> Option<&mut BoardItem> {
+    fn find_root_item_mut(&mut self, task_id: &str) -> Option<&mut BoardItem> {
         self.boards[0]
             .lists
             .iter_mut()
             .find_map(|list| list.items.iter_mut().find(|item| item.id == task_id))
     }
 
-    /// Non-interactive: the full path of the first OPEN, unclaimed task in
-    /// `list_filter` (case-insensitive), or - if not given - in whichever
-    /// list is named "next" or "todo" (case-insensitive), first list wins
-    /// if both exist. `Ok(None)` means no eligible task was found; read-only.
+    /// `Ok(None)` when no task is free.
     fn next_task(board_dir: PathBuf, list_filter: Option<&str>) -> Result<Option<PathBuf>, String> {
         if !board_dir.exists() {
             return Err(format!("Board '{}' does not exist.", board_dir.display()));
@@ -847,9 +789,6 @@ impl App {
         Ok(item.map(|item| root_dir.join(format!("{}.md", item.id))))
     }
 
-    /// Non-interactive: a flat, one-line-per-task listing of the board's
-    /// tasks for quick scanning (e.g. by an automated agent). Read-only -
-    /// does not create the board directory or mutate anything on disk.
     fn print_board(
         board_dir: PathBuf,
         list_filter: Option<&str>,
@@ -1050,10 +989,6 @@ impl App {
                             KeyCode::Enter => {
                                 if self.active_board().filter != "" {
                                     view.select_item_from_view(self.active_board_mut());
-                                    // Committing the search (vs. cancelling
-                                    // it with Esc) keeps the matched items
-                                    // highlighted after the filter clears,
-                                    // until the next Esc.
                                     let term = self.active_board().filter.clone();
                                     self.active_board_mut().highlight = term;
                                 }
@@ -1083,12 +1018,8 @@ impl App {
                         }
                         KeyCode::Down | KeyCode::Char('j') => self.scroll_viewer(1),
                         KeyCode::Up | KeyCode::Char('k') => self.scroll_viewer(-1),
-                        KeyCode::PageDown => {
-                            self.scroll_viewer(self.viewer_visible_height as i32)
-                        }
-                        KeyCode::PageUp => {
-                            self.scroll_viewer(-(self.viewer_visible_height as i32))
-                        }
+                        KeyCode::PageDown => self.scroll_viewer(self.viewer_visible_height as i32),
+                        KeyCode::PageUp => self.scroll_viewer(-(self.viewer_visible_height as i32)),
                         KeyCode::Home | KeyCode::Char('g') => self.viewer_scroll = 0,
                         KeyCode::End | KeyCode::Char('G') => {
                             self.viewer_scroll = self.max_viewer_scroll();
@@ -1104,7 +1035,7 @@ impl App {
     }
 
     fn make_context(&'_ mut self) -> Context<'_> {
-        // TODO: context should actually become app state
+        // TODO(grakdunk): make this part of the app state.
         let d = self.clipboard.clone();
         Context {
             board: self.active_board_mut(),
@@ -1164,10 +1095,8 @@ impl App {
         }
     }
 
-    /// Refreshes the currently selected item from its on-disk task file
-    /// before any explicit edit of it (title, done state, or list move) is
-    /// applied - disk is authoritative, so an edit must always start from
-    /// current disk state, not a possibly-stale in-memory copy.
+    /// An edit has to start from the file, which another process may have
+    /// changed.
     fn refresh_current_item(&mut self) {
         let dir = self.active_board_dir();
         if let Some(item) = self
@@ -1179,13 +1108,8 @@ impl App {
         }
     }
 
-    /// Called after a period of no keypresses: re-syncs the active board
-    /// from disk (new items added externally, and content/done/claimed
-    /// changes to known ones) so external activity - another `add`,
-    /// `claim`, `next`, or a hand edit - shows up without a keypress.
-    /// Skipped outside Normal mode so it can never interfere with an
-    /// in-progress edit, search, or popup.
     fn idle_refresh(&mut self) {
+        // This would get in the way of an edit, a search or a popup.
         if self.input_mode != InputMode::Normal {
             return;
         }
@@ -1194,10 +1118,7 @@ impl App {
         self.idle_sync_board(index, &dir);
     }
 
-    /// Re-reads the currently selected item's content/done/timestamps (but
-    /// not its title) from disk right before committing a title edit, so
-    /// changes made to the file while the title was being typed aren't
-    /// lost. A no-op for a brand-new, not-yet-saved item.
+    /// Keeps what others changed in the file while its title was being typed.
     fn refresh_current_item_content(&mut self) {
         let dir = self.active_board_dir();
         if let Some(item) = self
@@ -1254,7 +1175,10 @@ impl App {
     }
 
     fn insert_item_before_current_selection(&mut self) {
-        if let Some(cmd) = self.active_board_mut().insert_item_before_current_selection() {
+        if let Some(cmd) = self
+            .active_board_mut()
+            .insert_item_before_current_selection()
+        {
             if let Some(item) = self
                 .active_board_mut()
                 .current_list_mut()
@@ -1416,11 +1340,6 @@ impl App {
         Some(self.active_board_dir().join(format!("{}.md", item.id)))
     }
 
-    /// Copies the selected item's id to the system clipboard (not the
-    /// app's own yank/paste clipboard), e.g. to paste into `claim`/`close`
-    /// elsewhere. Best-effort: silently does nothing if there's no
-    /// selected/saved item, or no system clipboard is available (e.g. a
-    /// headless session).
     fn copy_selected_item_id(&mut self) {
         let Some(id) = self
             .active_board()
@@ -1434,9 +1353,6 @@ impl App {
         self.copy_to_system_clipboard(id);
     }
 
-    /// Copies "title (id)" for the selected item - the title already
-    /// carries any inline `#tags` as part of its text, same as everywhere
-    /// else in the app.
     fn copy_selected_item_title_with_id(&mut self) {
         let Some((text, id)) = self
             .active_board()
@@ -1450,9 +1366,6 @@ impl App {
         self.copy_to_system_clipboard(format!("{text} ({id})"));
     }
 
-    /// Sets the OS clipboard to `text`, lazily initializing (and then
-    /// reusing) the persistent clipboard handle - see `system_clipboard`'s
-    /// doc comment for why it must be kept alive across calls.
     fn copy_to_system_clipboard(&mut self, text: String) {
         if self.system_clipboard.is_none() {
             self.system_clipboard = arboard::Clipboard::new().ok();
@@ -1462,16 +1375,9 @@ impl App {
         }
     }
 
-    /// Opens the selected item's task file in `editor_command` (default
-    /// `emacsclient -n`, reusing an already-running Emacs server's
-    /// existing window). Expected to return immediately without taking
-    /// over the terminal, so - unlike the `v` viewer's captured-output
-    /// popup or a real terminal handoff - this is a fire-and-forget call:
-    /// any changes the editor makes land on disk asynchronously and get
-    /// picked up by the regular idle refresh, not immediately here.
+    /// The editor's changes show up with the next idle refresh, not here.
     fn edit_selected_item(&mut self) {
-        // Ensure the item has been assigned an id and its file is up to
-        // date before handing it off to an external command.
+        // A new task gets its id and its file from this.
         self.save_board();
         let Some(path) = self.selected_item_file_path() else {
             return;
@@ -1502,8 +1408,7 @@ impl App {
     }
 
     fn view_selected_item(&mut self) {
-        // Ensure the item has been assigned an id and its file is up to date
-        // before handing it off to an external command.
+        // A new task gets its id and its file from this.
         self.save_board();
         let Some(path) = self.selected_item_file_path() else {
             return;
@@ -1519,10 +1424,7 @@ impl App {
             )
         };
 
-        // With `viewer_omit_metadata`, feed the command a temp file with
-        // just the title/content, rather than the task file's own path, so
-        // its TOML frontmatter block never reaches the viewer at all.
-        let mut temp_path = None;
+        let mut copy_without_metadata = None;
         let view_path = if self.config.board_config.viewer_omit_metadata {
             let mut text = format!("# {title}\n");
             if !content.is_empty() {
@@ -1533,7 +1435,7 @@ impl App {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("task");
             let tmp = std::env::temp_dir().join(format!("oppenheimer-view-{stem}.md"));
             let _ = std::fs::write(&tmp, text);
-            temp_path = Some(tmp.clone());
+            copy_without_metadata = Some(tmp.clone());
             tmp
         } else {
             path.clone()
@@ -1548,13 +1450,13 @@ impl App {
         let output = ProcessCommand::new(program)
             .args(parts)
             .arg(&view_path)
-            // Best-effort: many tools (including glow) suppress color output
-            // when stdout isn't a tty, which it isn't since we capture it.
+            // Tools like glow drop their colors when they don't write to a
+            // terminal.
             .env("CLICOLOR_FORCE", "1")
             .env("FORCE_COLOR", "1")
             .output();
 
-        if let Some(tmp) = &temp_path {
+        if let Some(tmp) = &copy_without_metadata {
             let _ = std::fs::remove_file(tmp);
         }
 
@@ -1577,7 +1479,7 @@ impl App {
     }
 
     fn max_viewer_scroll(&self) -> u16 {
-        self.viewer_total_rows
+        self.viewer_wrapped_rows
             .saturating_sub(self.viewer_visible_height)
     }
 
@@ -1787,7 +1689,7 @@ impl App {
         }
         let inner = block.inner(area);
         self.viewer_visible_height = inner.height;
-        self.viewer_total_rows = wrapped_row_count(&self.viewer_lines, inner.width);
+        self.viewer_wrapped_rows = wrapped_row_count(&self.viewer_lines, inner.width);
 
         frame.render_widget(Clear, area);
         frame.render_widget(block, area);

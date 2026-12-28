@@ -9,19 +9,14 @@ pub struct BoardConfig {
     pub path_separator: PathSeparator,
     #[serde(default = "default_viewer_command")]
     pub viewer_command: String,
-    /// Whether the `v` viewer popup omits the task file's TOML metadata
-    /// block, showing only the title and content.
+    /// Hides the task file's TOML block in the viewer popup.
     #[serde(default = "default_true")]
     pub viewer_omit_metadata: bool,
-    /// Whether the `v` viewer popup omits the title bar the app draws on
-    /// the popup's border.
+    /// Hides the title on the viewer popup's border.
     #[serde(default = "default_true")]
     pub viewer_omit_header: bool,
-    /// Command used by `e` to open the selected task's file for editing.
-    /// Given the task file's path as its final argument. Expected to
-    /// return immediately without taking over the terminal (e.g. by
-    /// reusing an already-open window/frame) - not run as a foreground
-    /// terminal handoff, unlike a blocking terminal editor.
+    /// Gets the task file's path as its last argument. It has to return at
+    /// once: the app waits for it, and keeps the terminal.
     #[serde(default = "default_editor_command")]
     pub editor_command: String,
     #[serde(default, rename = "Styles")]
@@ -29,19 +24,12 @@ pub struct BoardConfig {
 }
 
 fn default_viewer_command() -> String {
-    // `--ansi` is needed because the command's output is captured through
-    // a pipe, not a real terminal: mdcat's terminal detection would
-    // otherwise fall back to plain text and the popup would lose all of
-    // its colors.
+    // `--ansi` keeps the colors, which mdcat drops when it writes to a pipe.
     "mdcat --ansi --theme catppuccin-mocha".to_string()
 }
 
 fn default_editor_command() -> String {
-    // Opens the file in an already-running Emacs server (`emacs
-    // --daemon`/`(server-start)`), reusing its existing window/frame
-    // rather than creating a new one; `-n` returns immediately instead of
-    // waiting for the buffer to be closed. Requires a server to already
-    // be running.
+    // Needs a running Emacs server. `-n` returns without waiting for the edit.
     "emacsclient -n".to_string()
 }
 
@@ -71,10 +59,29 @@ impl Default for PathSeparator {
     }
 }
 
+#[derive(Default, Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum IdScheme {
+    /// Ids that can be read out loud, like `marbek42`.
+    #[default]
+    Words,
+    /// Eight characters from `[a-z0-9]`, like `a1b2c3d4`.
+    Random,
+}
+
+#[derive(Default, Debug, Serialize, Deserialize, Clone, Copy)]
+pub struct IdConfig {
+    #[serde(default)]
+    pub scheme: IdScheme,
+}
+
 #[derive(Default, Debug, Serialize, Deserialize, Clone)]
 pub struct Config {
     #[serde(rename = "Board")]
     pub board_config: BoardConfig,
+    /// Defaulted, since `confy` never adds a missing section to a config file.
+    #[serde(default, rename = "Ids")]
+    pub ids: IdConfig,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -87,9 +94,7 @@ pub struct Styles {
     pub fringe_on: Style,
     pub fringe_off: Style,
     pub selected: Style,
-    /// Background for items matching a committed search (see the `/` key),
-    /// applied per-span alongside their normal foreground colors and bold,
-    /// so tags/fringe stay legible rather than being overridden.
+    /// Background of the tasks that match a committed search.
     #[serde(default = "default_highlight_bg", with = "color_serde")]
     pub highlight_bg: Color,
 }
@@ -215,4 +220,36 @@ fn color_to_str(color: &Color) -> String {
         Color::Reset => return "".to_string(),
     }
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_config_without_ids_section_defaults_to_words() {
+        let config: Config = toml::from_str("[Board]\ndim_tailing_items = true\n").unwrap();
+        assert!(config.board_config.dim_tailing_items);
+        assert_eq!(config.ids.scheme, IdScheme::Words);
+    }
+
+    #[test]
+    fn test_id_scheme_round_trips_through_toml() {
+        let config: Config = toml::from_str("[Board]\n\n[Ids]\nscheme = \"random\"\n").unwrap();
+        assert_eq!(config.ids.scheme, IdScheme::Random);
+
+        let written = toml::to_string(&config).unwrap();
+        assert!(written.contains("scheme = \"random\""), "{written}");
+        assert_eq!(
+            toml::from_str::<Config>(&written).unwrap().ids.scheme,
+            IdScheme::Random
+        );
+    }
+
+    #[test]
+    fn test_generated_default_config_names_the_words_scheme() {
+        let written = toml::to_string(&Config::default()).unwrap();
+        assert!(written.contains("[Ids]"), "{written}");
+        assert!(written.contains("scheme = \"words\""), "{written}");
+    }
 }

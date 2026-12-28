@@ -76,7 +76,7 @@ Tag a task `#spec-needed` and run `/specify`. It looks for the tagged tasks and 
 ## Command line
 
 - `oppenheimer <board_name>` opens the board in the TUI, creating the folder if it doesn't exist yet.
-- `oppenheimer <board_name> add "title #tag1 #tag2"` adds a task to the board's first list. `--template=custom` seeds its content from `.templates/custom.md`.
+- `oppenheimer <board_name> add "title #tag1 #tag2"` adds a task to the board's `UNLISTED` list, without touching `board.toml`. `--template=custom` seeds its content from `.templates/custom.md`.
 - `oppenheimer <board_name> print` prints one labeled line per task. `--list=name` and `--open` narrow it down.
 - `oppenheimer <board_name> claim <task_id_or_path> --id=<agent_id>` marks a task as claimed by that agent.
 - `oppenheimer <board_name> close --id=<task_id_or_path>` marks a task done. Idempotent.
@@ -122,7 +122,7 @@ If a `.templates` folder exists in the current directory, its `default.md` is us
 | `v`                            | View current item's file in a popup, via the configured viewer |
 | `e`                            | Open current item's file in an external editor, via the configured editor |
 | `c`                            | Copy current item's id to the system clipboard |
-| `Shift + c` or `C`             | Copy current item's title with its id in parentheses, e.g. `Fix login bug #urgent (a1b2c3d4)` |
+| `Shift + c` or `C`             | Copy current item's title with its id in parentheses, e.g. `Fix login bug #urgent (marbek42)` |
 | `j`/`k`, `Down`/`Up` (in popup) | Scroll the viewer popup      |
 | `Esc`/`q`/`Enter` (in popup)   | Close the viewer popup        |
 | `u`                            | Undo action                   |
@@ -183,6 +183,21 @@ Each style can have a foreground (`fg`) and a background (`bg`) color.
 - **`selected`**: Style for selected items (usually used just to set the background).
 
 - **`highlight_bg`**: Background color for items matching a committed search. Unlike the other entries this is a single color rather than an `fg`/`bg` pair, defaulting to a dark teal (`24`).
+
+### `IdConfig`
+
+Task ids are the `<id>.md` file names on disk, the `[id]` shown on an item's header line, and what `claim`/`close` and the agent workflow's branch names are written in terms of. `[Ids]` picks how new ones are minted.
+
+#### Options
+
+- **`scheme`**: `"words"` (the default) mints pronounceable, word-like ids - `plabfeer`, `noubsed5`, `grookhab` - so an id can be read out loud, typed from memory, and recognized in a branch name. `"random"` is the older scheme, eight characters drawn flat from `[a-z0-9]`, e.g. `a1b2c3d4`.
+
+Both are always eight characters. A word-like id shorter than that is padded with up to two trailing digits, which is also where the extra entropy comes from.
+
+    [Ids]
+    scheme = "words"
+
+Ids are opaque strings everywhere - nothing parses one apart from stripping its `.md` extension - so the two kinds mix freely within a board folder and changing this only affects ids minted from then on. There is nothing to migrate, and no need to touch a `config.toml` written before `[Ids]` existed: it keeps loading and picks up the word-like scheme.
 
 ### Defaults
 

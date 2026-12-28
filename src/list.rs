@@ -23,16 +23,10 @@ pub struct BoardItem {
     pub created_at: Option<DateTime<Utc>>,
     pub modified_at: Option<DateTime<Utc>>,
     pub closed_at: Option<DateTime<Utc>>,
-    /// Identifier of the agent that has claimed this task, if any (set via
-    /// the `claim` CLI command). Read-only from the TUI: shown as a
-    /// "CLAIMED" prefix, never edited through normal title editing.
+    /// The agent that claimed the task. Only the `claim` command sets it.
     pub claimed: Option<String>,
-    /// Transient, in-memory only: set whenever this item is explicitly
-    /// edited (text, done state, or list membership), cleared once that
-    /// change has been written to disk. Never read from or written to the
-    /// task file itself. Disk is authoritative for existing tasks, so a
-    /// save only ever rewrites a task file when this is set (or the item
-    /// is brand new) - never as a side effect of an unrelated action.
+    /// Has a change that isn't in the task file yet. A save writes only such
+    /// tasks, so it never undoes changes made to the other files.
     pub dirty: bool,
 }
 
@@ -52,14 +46,11 @@ impl BoardItem {
             dirty: false,
         }
     }
-    /// Marks the item as modified now and due for a disk write.
     pub fn touch(&mut self) {
         self.modified_at = Some(Utc::now());
         self.dirty = true;
     }
-    /// Marks the item as due for a disk write without changing
-    /// `modified_at` - for structural changes (e.g. restoring a
-    /// previously-deleted item) that aren't themselves content edits.
+    /// For a change that isn't an edit, so `modified_at` stays as it is.
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
     }
@@ -79,11 +70,15 @@ impl BoardItem {
     ) -> Text<'_> {
         let mut text = Text::default();
         text.push_line(self.header_line(index, number_width, column_width, styles));
-        // Per-span backgrounds are set explicitly below (fringe/item/tag),
-        // which would otherwise take precedence over a bg set on the whole
-        // `Line` - so a search-match highlight has to swap in through this
-        // instead of being layered on afterwards.
-        let bg = |normal: Color| if is_highlighted { styles.highlight_bg } else { normal };
+        // Swap the background span by span. Set on the whole line, it would
+        // lose to the spans' own.
+        let bg = |normal: Color| {
+            if is_highlighted {
+                styles.highlight_bg
+            } else {
+                normal
+            }
+        };
 
         let (s, o) = textwrap::unfill(&self.text);
         let wrapped_text = textwrap::wrap(&s, wrapping_presets(o.width(column_width - 1)));
@@ -105,7 +100,9 @@ impl BoardItem {
                         action.clear();
                         in_hash = true;
                     }
-                    line += "#".fg(styles.tag_hashsign.fg).bg(bg(styles.tag_hashsign.bg));
+                    line += "#"
+                        .fg(styles.tag_hashsign.fg)
+                        .bg(bg(styles.tag_hashsign.bg));
                 } else if ch.is_whitespace() {
                     action.push(ch);
                     if in_hash {
@@ -141,10 +138,8 @@ impl BoardItem {
         }
     }
 
-    /// The full text a search should match against: the title plus every
-    /// fragment shown in the header line (id, claimed status, created_at),
-    /// regardless of whether a given fragment actually fit on screen -
-    /// so `/` search finds items by id or claim state, not just title.
+    /// All that the header line can show, even what didn't fit on screen, so
+    /// that a search finds a task by id or claim too.
     pub fn searchable_text(&self) -> String {
         let mut text = self.text.clone();
         if !self.id.is_empty() {
@@ -159,17 +154,8 @@ impl BoardItem {
         text
     }
 
-    /// The item's always-present, non-editable metadata line: `[#N] [id]
-    /// [CLAIMED] [created_at]`, in that priority order - `N` is the
-    /// item's 1-based position in the list, zero-padded to `number_width`
-    /// (computed by the caller from what's currently scrolled into view,
-    /// so it stays aligned across the visible items rather than the
-    /// list's full size). Has no fringe (unlike the title rows below it)
-    /// since it isn't part of the cascading-sub-board indicator. Each
-    /// bracketed fragment is included only if it fits in `column_width`
-    /// and the data for it exists; fragments are never partially
-    /// truncated, and a fragment that doesn't fit doesn't block a later,
-    /// shorter one from still being tried.
+    /// A part shows only if it fits whole. One that doesn't fit doesn't stop a
+    /// shorter one after it.
     fn header_line(
         &self,
         index: usize,

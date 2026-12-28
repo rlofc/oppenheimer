@@ -312,7 +312,7 @@ mod tests {
         assert_eq!(editable.text, "c");
 
         controller.input(&mut editable, KeyEvent::from(KeyCode::Backspace), 80);
-        assert_eq!(editable.text, "c"); // No change since cursor is at the beginning
+        assert_eq!(editable.text, "c", "the cursor is at the start");
     }
 
     #[test]
@@ -331,7 +331,7 @@ mod tests {
         assert_eq!(editable.text, "a");
 
         controller.input(&mut editable, KeyEvent::from(KeyCode::Delete), 80);
-        assert_eq!(editable.text, "a"); // No change since cursor is at the end
+        assert_eq!(editable.text, "a", "the cursor is at the end");
 
         controller.input(&mut editable, KeyEvent::from(KeyCode::Left), 80);
         controller.input(&mut editable, KeyEvent::from(KeyCode::Delete), 80);
@@ -355,7 +355,7 @@ mod tests {
         assert_eq!(controller.character_index, 0);
 
         controller.input(&mut editable, KeyEvent::from(KeyCode::Left), 80);
-        assert_eq!(controller.character_index, 0); // Cannot move left anymore
+        assert_eq!(controller.character_index, 0);
     }
 
     #[test]
@@ -375,7 +375,7 @@ mod tests {
         assert_eq!(controller.character_index, 3);
 
         controller.input(&mut editable, KeyEvent::from(KeyCode::Right), 80);
-        assert_eq!(controller.character_index, 3); // Cannot move right anymore
+        assert_eq!(controller.character_index, 3);
     }
 
     #[test]

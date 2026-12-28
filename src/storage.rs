@@ -1,16 +1,14 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 use serde_derive::{Deserialize, Serialize};
 
+use crate::config::IdConfig;
+use crate::ids;
 use crate::{App, Board, BoardItem, BoardList};
 
-const ID_LEN: usize = 8;
-const ID_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
 const BOARD_META_FILE: &str = "board.toml";
 
 #[derive(Default, Serialize, Deserialize)]
@@ -40,31 +38,6 @@ struct TaskFrontMatter {
     closed_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claimed: Option<String>,
-}
-
-fn generate_unique_id(dir: &Path) -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    loop {
-        let mut seed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or_default();
-        seed ^= (std::process::id() as u64).wrapping_mul(0x9E3779B97F4A7C15);
-        seed ^= COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(0xBF58476D1CE4E5B9);
-
-        let mut id = String::with_capacity(ID_LEN);
-        let mut n = seed;
-        for _ in 0..ID_LEN {
-            id.push(ID_ALPHABET[(n % ID_ALPHABET.len() as u64) as usize] as char);
-            n /= ID_ALPHABET.len() as u64;
-            if n == 0 {
-                n = seed.rotate_right(id.len() as u32).wrapping_add(1);
-            }
-        }
-        if !dir.join(format!("{id}.md")).exists() && !dir.join(&id).exists() {
-            return id;
-        }
-    }
 }
 
 pub(crate) fn extract_tags(text: &str) -> Vec<String> {
@@ -162,12 +135,25 @@ fn write_task_file(path: &Path, item: &BoardItem) -> std::io::Result<()> {
     atomic_write(path, &out)
 }
 
-/// Refreshes `item`'s text/content/done/timestamps from its on-disk task
-/// file - disk is authoritative for existing tasks, since they may have
-/// been edited externally. A no-op for items that aren't persisted yet
-/// (empty id) or whose file no longer exists, so it never blanks out an
-/// item that's genuinely new or whose file went missing. `item.id`,
-/// `item.board`, and the transient `dirty` flag are left untouched.
+/// Leaves board.toml alone, since an open session may save it at the same time.
+/// That session then adopts the file as an orphan.
+pub(crate) fn write_new_task(
+    dir: &Path,
+    title: &str,
+    content: String,
+    id_config: &IdConfig,
+) -> std::io::Result<std::path::PathBuf> {
+    fs::create_dir_all(dir)?;
+    let mut item = BoardItem::new(title);
+    item.id = ids::unique_in(dir, id_config);
+    item.content = content;
+    let path = dir.join(format!("{}.md", item.id));
+    write_task_file(&path, &item)?;
+    Ok(path)
+}
+
+/// The task file wins, since other processes edit it too. An item without one
+/// stays as it is.
 pub(crate) fn refresh_item_from_disk(dir: &Path, item: &mut BoardItem) {
     let Some(fresh) = load_fresh_for_refresh(dir, item) else {
         return;
@@ -177,10 +163,7 @@ pub(crate) fn refresh_item_from_disk(dir: &Path, item: &mut BoardItem) {
     item.text = text;
 }
 
-/// Like `refresh_item_from_disk`, but leaves `item.text` untouched - for
-/// re-reading an item's content/done/timestamps out from under an
-/// in-progress title edit (right before committing it) without discarding
-/// what's just been typed.
+/// Keeps `item.text`, which can hold a title that's still being typed.
 pub(crate) fn refresh_item_content_from_disk(dir: &Path, item: &mut BoardItem) {
     let Some(fresh) = load_fresh_for_refresh(dir, item) else {
         return;
@@ -221,11 +204,8 @@ fn write_board_meta(dir: &Path, meta: &BoardMeta) -> std::io::Result<()> {
 }
 
 impl App {
-    /// Loads the board rooted at `self.board_dir` into `self.boards[0]`,
-    /// recursively populating the board arena for any cascading sub-boards.
-    /// Returns whether any orphan tasks were found (and folded into a
-    /// dedicated "UNLISTED" list) anywhere in the tree, so the caller can
-    /// decide whether that fix needs persisting right away.
+    /// Returns whether it found orphan tasks, which board.toml still has to
+    /// list.
     pub fn load_board_from_root(&mut self) -> bool {
         let dir = self.board_dir.clone();
         self.load_board_into(&dir, 0)
@@ -264,9 +244,8 @@ impl App {
             self.boards[board_index].lists.push(list);
         }
 
-        // Any <id>.md file in this directory that isn't referenced by any
-        // list in board.toml is an orphan - fold them all into a dedicated
-        // "UNLISTED" list so they're not silently lost.
+        // A task file that no list names is an orphan. Show it instead of
+        // losing it.
         let mut orphan_items: Vec<BoardItem> = Vec::new();
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
@@ -274,7 +253,10 @@ impl App {
                 if path.extension().and_then(|e| e.to_str()) != Some("md") {
                     continue;
                 }
-                let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string)
+                let Some(id) = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
                 else {
                     continue;
                 };
@@ -297,27 +279,92 @@ impl App {
             }
         }
         if !orphan_items.is_empty() {
-            orphan_items.sort_by(|a, b| a.id.cmp(&b.id));
-            let existing = self.boards[board_index]
-                .lists
-                .iter_mut()
-                .find(|list| list.name.to_lowercase() == "unlisted");
-            if let Some(list) = existing {
-                list.items.extend(orphan_items);
-            } else {
-                self.boards[board_index].lists.insert(
-                    0,
-                    BoardList {
-                        name: "UNLISTED".to_string(),
-                        items: orphan_items,
-                        ..Default::default()
-                    },
-                );
-            }
+            self.fold_into_unlisted(board_index, orphan_items, true);
             found_orphans = true;
         }
 
         found_orphans
+    }
+
+    /// `at_front` is for a fresh load. In an open session, a new first list
+    /// would shift the indices that the undo history holds.
+    fn fold_into_unlisted(
+        &mut self,
+        board_index: usize,
+        mut items: Vec<BoardItem>,
+        at_front: bool,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+        let lists = &mut self.boards[board_index].lists;
+        if let Some(list) = lists
+            .iter_mut()
+            .find(|list| list.name.to_lowercase() == "unlisted")
+        {
+            list.items.extend(items);
+            return;
+        }
+        let list = BoardList {
+            name: "UNLISTED".to_string(),
+            items,
+            ..Default::default()
+        };
+        if at_front {
+            lists.insert(0, list);
+        } else {
+            lists.push(list);
+        }
+    }
+
+    /// `oppenheimer <board> add` writes only the task file. Without this, its
+    /// task wouldn't show in an open session.
+    fn adopt_orphan_tasks(&mut self, board_index: usize, dir: &Path, disk_meta: &BoardMeta) {
+        let referenced: HashSet<String> = disk_meta
+            .lists
+            .iter()
+            .flat_map(|list| list.items.iter().cloned())
+            .collect();
+
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut orphan_ids: Vec<String> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let Some(id) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            // A known id is in memory already, or was deleted here.
+            if referenced.contains(&id) || self.known_task_ids.contains(&id) {
+                continue;
+            }
+            orphan_ids.push(id);
+        }
+
+        let mut orphan_items: Vec<BoardItem> = Vec::new();
+        for id in orphan_ids {
+            self.known_task_ids.insert(id.clone());
+            let mut item = load_task_file(&dir.join(format!("{id}.md")), &id);
+            let sub_dir = dir.join(&id);
+            if sub_dir.is_dir() {
+                self.boards
+                    .push(Board::default().with_config(self.config.board_config.clone()));
+                let sub_index = self.boards.len() - 1;
+                item.board = Some(sub_index);
+                self.load_board_into(&sub_dir, sub_index);
+            }
+            orphan_items.push(item);
+        }
+        self.fold_into_unlisted(board_index, orphan_items, false);
     }
 
     pub fn save_board(&mut self) {
@@ -326,30 +373,20 @@ impl App {
         }
     }
 
-    /// Same as `save_board`, but hands the error back instead of printing
-    /// it - for non-interactive callers (e.g. `migrate`) that need to fail
-    /// with a message of their own.
+    /// For callers that fail with a message of their own, like `migrate`.
     pub(crate) fn try_save_board(&mut self) -> std::io::Result<()> {
         let dir = self.board_dir.clone();
         self.save_board_dir(0, &dir)
     }
 
-    /// Folds in any items present in the on-disk board.toml but not yet
-    /// known in memory - e.g. added by a concurrent `oppenheimer ... add`
-    /// invocation while this session was open - before this session
-    /// overwrites board.toml with its own state, so that external addition
-    /// isn't silently dropped.
+    /// Takes in what other processes changed, so that the next save of
+    /// board.toml doesn't undo it.
     fn merge_external_list_changes(&mut self, board_index: usize, dir: &Path) {
         let disk_meta = read_board_meta(dir);
-        if disk_meta.lists.is_empty() {
-            return;
-        }
 
         for (disk_pos, disk_list) in disk_meta.lists.iter().enumerate() {
-            // Only ids this session has genuinely never seen before are
-            // adopted - one it has seen but no longer has in memory was
-            // deliberately removed locally (e.g. deleted), not added
-            // externally, and must not be resurrected.
+            // A known id that's no longer in memory was deleted here. Don't
+            // bring it back.
             let missing_ids: Vec<&String> = disk_list
                 .items
                 .iter()
@@ -390,16 +427,12 @@ impl App {
                     .push(item);
             }
         }
+
+        self.adopt_orphan_tasks(board_index, dir, &disk_meta);
     }
 
-    /// Lightweight, read-only disk sync for a single board directory,
-    /// meant to be called periodically while the app is idle: adopts any
-    /// task ids added externally (like `merge_external_list_changes`) and
-    /// refreshes every already-known item's content/done/claimed/
-    /// timestamps from disk, so changes made by another process (e.g.
-    /// `claim`, `next`, or a hand edit) show up without a keypress. Never
-    /// writes anything. Items with an unsaved local edit (`dirty`) are
-    /// left alone so this can't clobber work in progress.
+    /// Never writes, so it can run while idle. Tasks with an unsaved change
+    /// keep it.
     pub(crate) fn idle_sync_board(&mut self, board_index: usize, dir: &Path) {
         self.merge_external_list_changes(board_index, dir);
         for list in self.boards[board_index].lists.iter_mut() {
@@ -419,6 +452,7 @@ impl App {
         let mut meta = BoardMeta::default();
         let mut recursions: Vec<(usize, std::path::PathBuf)> = Vec::new();
         let mut keep_ids: HashSet<String> = HashSet::new();
+        let id_config = self.config.ids;
 
         {
             let board = &mut self.boards[board_index];
@@ -430,7 +464,7 @@ impl App {
                 for item in list.items.iter_mut() {
                     let is_new = item.id.is_empty();
                     if is_new {
-                        item.id = generate_unique_id(dir);
+                        item.id = ids::unique_in(dir, &id_config);
                     }
                     if item.created_at.is_none() {
                         item.created_at = Some(Utc::now());
@@ -441,12 +475,8 @@ impl App {
                     keep_ids.insert(item.id.clone());
                     list_meta.items.push(item.id.clone());
 
-                    // Disk is authoritative for existing tasks: only write
-                    // a task file when it's brand new, or when this item
-                    // was explicitly edited (item.dirty). An unrelated
-                    // save (e.g. reordering a different item) must never
-                    // rewrite - and so never clobber - a task file that
-                    // wasn't actually touched this cycle.
+                    // Rewriting an unchanged task could undo what another
+                    // process wrote.
                     if is_new || item.dirty {
                         let task_path = dir.join(format!("{}.md", item.id));
                         write_task_file(&task_path, item)?;
@@ -496,10 +526,12 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::ID_LEN;
     use std::path::PathBuf;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("oppenheimer_test_{name}_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("oppenheimer_test_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -610,8 +642,6 @@ mod tests {
         });
         app.save_board();
 
-        // A stray task file that board.toml never references - e.g. left
-        // behind by a crash mid-write, or copied in by hand.
         let orphan_content = "+++\ntags = []\ndone = false\n+++\n# Stray task\n";
         fs::write(dir.join("orphan01.md"), orphan_content).unwrap();
 
@@ -638,9 +668,7 @@ mod tests {
             items: vec![BoardItem::new("Tracked task")],
             ..Default::default()
         });
-        // A user-created (or previously fixed-up) list already named
-        // "UNLISTED", case-insensitively and not necessarily first - new
-        // orphans should land here rather than spawning a duplicate.
+        // The name matches in any case.
         app.boards[0].lists.push(BoardList {
             name: "unlisted".to_string(),
             items: vec![BoardItem::new("Already unlisted")],
@@ -666,6 +694,71 @@ mod tests {
     }
 
     #[test]
+    fn test_open_session_adopts_an_added_orphan_instead_of_sweeping_it_away() {
+        let dir = temp_dir("orphan_live_adopt");
+        let mut app = setup_test_app(dir.clone());
+        app.boards[0].lists.push(BoardList {
+            name: "To Do".to_string(),
+            items: vec![BoardItem::new("Tracked task")],
+            ..Default::default()
+        });
+        app.save_board();
+
+        let board_toml_before = fs::read_to_string(dir.join(BOARD_META_FILE)).unwrap();
+        let added = write_new_task(
+            &dir,
+            "Added from the CLI",
+            String::new(),
+            &IdConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join(BOARD_META_FILE)).unwrap(),
+            board_toml_before
+        );
+
+        app.save_board();
+        assert!(added.exists());
+        assert_eq!(app.boards[0].lists.len(), 2);
+        assert_eq!(app.boards[0].lists[0].name, "To Do");
+        assert_eq!(app.boards[0].lists[1].name, "UNLISTED");
+        assert_eq!(app.boards[0].lists[1].items.len(), 1);
+        assert_eq!(app.boards[0].lists[1].items[0].text, "Added from the CLI");
+
+        let mut loaded = setup_test_app(dir.clone());
+        loaded.boards[0] = Board::default();
+        assert!(!loaded.load_board_from_root());
+        assert_eq!(loaded.boards[0].lists[1].name, "UNLISTED");
+        assert_eq!(
+            loaded.boards[0].lists[1].items[0].text,
+            "Added from the CLI"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_orphan_adoption_does_not_resurrect_a_locally_deleted_task() {
+        let dir = temp_dir("orphan_no_resurrect");
+        let mut app = setup_test_app(dir.clone());
+        app.boards[0].lists.push(BoardList {
+            name: "To Do".to_string(),
+            items: vec![BoardItem::new("Keep me"), BoardItem::new("Delete me")],
+            ..Default::default()
+        });
+        app.save_board();
+
+        // The file is still there when the save merges, and must not come back.
+        app.boards[0].lists[0].items.remove(1);
+        app.save_board();
+
+        assert_eq!(app.boards[0].lists.len(), 1);
+        assert_eq!(app.boards[0].lists[0].items.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_merge_adopts_external_additions_but_not_local_deletions() {
         let dir = temp_dir("merge_external");
         let mut app = setup_test_app(dir.clone());
@@ -678,8 +771,6 @@ mod tests {
         let keep_id = app.boards[0].lists[0].items[0].id.clone();
         let delete_id = app.boards[0].lists[0].items[1].id.clone();
 
-        // Simulate a concurrent `oppenheimer ... add` from another process:
-        // a brand new task file plus a board.toml this session never wrote.
         let external_id = "ext12345";
         fs::write(
             dir.join(format!("{external_id}.md")),
@@ -691,9 +782,6 @@ mod tests {
         );
         fs::write(dir.join("board.toml"), external_board_toml).unwrap();
 
-        // Meanwhile, in this session, the user deletes "Delete me" - purely
-        // in memory, the way a real DeleteItemCommand would, before the
-        // next save picks up the externally-written board.toml above.
         app.boards[0].lists[0].items.remove(1);
         app.save_board();
 
@@ -720,12 +808,9 @@ mod tests {
         app.save_board();
         let id1 = app.boards[0].lists[0].items[0].id.clone();
 
-        // Externally edit Task 1's file (like `claim` would).
         let external_content = "+++\ntags = []\ndone = true\nclaimed = \"agent-x\"\n+++\n# Task 1 (edited externally)\n";
         fs::write(dir.join(format!("{id1}.md")), external_content).unwrap();
 
-        // Externally add a brand new task, the way `oppenheimer ... add`
-        // would: a new file plus an updated board.toml.
         let ext_id = "extsync1";
         fs::write(
             dir.join(format!("{ext_id}.md")),
@@ -739,7 +824,6 @@ mod tests {
         )
         .unwrap();
 
-        // Task 2 has an unsaved local edit; idle sync must not clobber it.
         app.boards[0].lists[0].items[1].text = "Task 2 (edited locally, unsaved)".to_string();
         app.boards[0].lists[0].items[1].dirty = true;
 
@@ -769,16 +853,11 @@ mod tests {
         let id = app.boards[0].lists[0].items[0].id.clone();
         assert!(!app.boards[0].lists[0].items[0].dirty);
 
-        // Simulate an external process editing the task file directly.
         let task_path = dir.join(format!("{id}.md"));
         let external_content = "+++\nlist = \"To Do\"\ntags = []\ndone = false\n+++\n# Edited externally\n\nSome notes added by hand.\n";
         fs::write(&task_path, external_content).unwrap();
 
-        // An unrelated save (e.g. adding a different item) must not
-        // touch this item's file, since it isn't dirty.
-        app.boards[0].lists[0]
-            .items
-            .push(BoardItem::new("Task 2"));
+        app.boards[0].lists[0].items.push(BoardItem::new("Task 2"));
         app.save_board();
 
         let on_disk = fs::read_to_string(&task_path).unwrap();
@@ -825,8 +904,6 @@ mod tests {
         app.save_board();
         let id = app.boards[0].lists[0].items[0].id.clone();
 
-        // Simulate an external edit made to the file's content/done while
-        // the user is mid-way through typing a new title in the TUI.
         let task_path = dir.join(format!("{id}.md"));
         let external_content = "+++\nlist = \"To Do\"\ntags = []\ndone = true\n+++\n# Original title\n\nExternal notes added mid-edit.\n";
         fs::write(&task_path, external_content).unwrap();
@@ -835,9 +912,7 @@ mod tests {
         item.text = "Title being typed by the user".to_string();
         refresh_item_content_from_disk(&dir, &mut item);
 
-        // The in-progress title must survive untouched...
         assert_eq!(item.text, "Title being typed by the user");
-        // ...while content/done pick up the external edit.
         assert_eq!(item.content, "External notes added mid-edit.");
         assert!(item.done);
 
