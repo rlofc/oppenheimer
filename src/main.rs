@@ -52,7 +52,7 @@ use crossterm::event::KeyModifiers;
 use ratatui_textarea::{Input, Key, TextArea};
 use search::{FilteredBoardView, SearchController};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     process::Command as ProcessCommand,
     time::Duration,
@@ -677,6 +677,9 @@ struct App {
     /// Every task id this session has loaded or created, deleted ones included.
     /// Another process added any task file whose id isn't here.
     known_task_ids: HashSet<String>,
+    /// Each board's task id to list name map, as of this session's last
+    /// read or write of its board.toml. Moves made elsewhere differ from it.
+    synced_list_membership: HashMap<usize, HashMap<String, String>>,
 }
 
 struct BoardReference {

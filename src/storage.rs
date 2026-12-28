@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -191,11 +191,53 @@ fn apply_refreshed_content(item: &mut BoardItem, fresh: BoardItem) {
     item.claimed = fresh.claimed;
 }
 
+fn find_item(lists: &[BoardList], id: &str) -> Option<(usize, usize)> {
+    lists.iter().enumerate().find_map(|(list_index, list)| {
+        let item_index = list.items.iter().position(|item| item.id == id)?;
+        Some((list_index, item_index))
+    })
+}
+
 fn read_board_meta(dir: &Path) -> BoardMeta {
     fs::read_to_string(dir.join(BOARD_META_FILE))
         .ok()
         .and_then(|s| toml::from_str(&s).ok())
         .unwrap_or_default()
+}
+
+fn list_membership(meta: &BoardMeta) -> HashMap<String, String> {
+    meta.lists
+        .iter()
+        .flat_map(|list| list.items.iter().map(|id| (id.clone(), list.name.clone())))
+        .collect()
+}
+
+fn remove_keeping_cursor(list: &mut BoardList, index: usize) -> BoardItem {
+    let item = list.items.remove(index);
+    if let Some(selected) = list.selected_item_index {
+        let shifted_up = index < selected;
+        list.set_selection_index(if shifted_up { selected - 1 } else { selected });
+        sync_visible_cursor(list);
+    }
+    item
+}
+
+fn insert_keeping_cursor(list: &mut BoardList, index: usize, item: BoardItem) {
+    list.items.insert(index, item);
+    if let Some(selected) = list.selected_item_index {
+        if index <= selected {
+            list.selected_item_index = Some(selected + 1);
+        }
+        sync_visible_cursor(list);
+    }
+}
+
+/// Only the current list shows its cursor, so leave hidden ones hidden.
+fn sync_visible_cursor(list: &BoardList) {
+    let mut state = list.state.borrow_mut();
+    if state.selected().is_some() {
+        state.select(list.selected_item_index);
+    }
 }
 
 fn write_board_meta(dir: &Path, meta: &BoardMeta) -> std::io::Result<()> {
@@ -213,6 +255,8 @@ impl App {
 
     fn load_board_into(&mut self, dir: &Path, board_index: usize) -> bool {
         let meta = read_board_meta(dir);
+        self.synced_list_membership
+            .insert(board_index, list_membership(&meta));
         let mut referenced_ids: HashSet<String> = HashSet::new();
         for list_meta in &meta.lists {
             referenced_ids.extend(list_meta.items.iter().cloned());
@@ -383,6 +427,13 @@ impl App {
     /// board.toml doesn't undo it.
     fn merge_external_list_changes(&mut self, board_index: usize, dir: &Path) {
         let disk_meta = read_board_meta(dir);
+        // A staged command holds item indices until it's committed, so moves
+        // wait for it.
+        if self.staged.is_none() {
+            self.apply_external_moves(board_index, &disk_meta);
+            self.synced_list_membership
+                .insert(board_index, list_membership(&disk_meta));
+        }
 
         for (disk_pos, disk_list) in disk_meta.lists.iter().enumerate() {
             // A known id that's no longer in memory was deleted here. Don't
@@ -429,6 +480,79 @@ impl App {
         }
 
         self.adopt_orphan_tasks(board_index, dir, &disk_meta);
+    }
+
+    /// Leaves out tasks that this session moved too.
+    fn apply_external_moves(&mut self, board_index: usize, disk_meta: &BoardMeta) {
+        let Some(synced) = self.synced_list_membership.get(&board_index) else {
+            return;
+        };
+        let moves: Vec<(String, String, String, usize)> = disk_meta
+            .lists
+            .iter()
+            .flat_map(|list| {
+                list.items.iter().enumerate().filter_map(|(position, id)| {
+                    let synced_list = synced.get(id)?;
+                    (*synced_list != list.name)
+                        .then(|| (id.clone(), synced_list.clone(), list.name.clone(), position))
+                })
+            })
+            .collect();
+        if moves.is_empty() {
+            return;
+        }
+
+        let open_sub_board_sources: Vec<(usize, String)> = self
+            .board_path
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.source_board == board_index)
+            .filter_map(|(path_index, r)| {
+                let item = &self.boards[board_index].lists[r.source_list?].items[r.source_item?];
+                Some((path_index, item.id.clone()))
+            })
+            .collect();
+
+        let mut moved_any = false;
+        let lists = &mut self.boards[board_index].lists;
+        for (id, synced_list, disk_list, position) in moves {
+            let Some((from_list, from_index)) = find_item(lists, &id) else {
+                continue;
+            };
+            let moved_locally_too = lists[from_list].name != synced_list;
+            if moved_locally_too {
+                continue;
+            }
+            let to_list = match lists.iter().position(|list| list.name == disk_list) {
+                Some(index) => index,
+                None => {
+                    lists.push(BoardList {
+                        name: disk_list,
+                        ..Default::default()
+                    });
+                    lists.len() - 1
+                }
+            };
+            let item = remove_keeping_cursor(&mut lists[from_list], from_index);
+            let to_index = position.min(lists[to_list].items.len());
+            insert_keeping_cursor(&mut lists[to_list], to_index, item);
+            moved_any = true;
+        }
+        if !moved_any {
+            return;
+        }
+
+        for (path_index, id) in open_sub_board_sources {
+            if let Some((list, item)) = find_item(&self.boards[board_index].lists, &id) {
+                let reference = &mut self.board_path[path_index];
+                reference.source_list = Some(list);
+                reference.source_item = Some(item);
+            }
+        }
+        self.undo
+            .retain(|command| command.board_index != board_index);
+        self.redo
+            .retain(|command| command.board_index != board_index);
     }
 
     /// Never writes, so it can run while idle. Tasks with an unsaved change
@@ -515,6 +639,8 @@ impl App {
         }
 
         write_board_meta(dir, &meta)?;
+        self.synced_list_membership
+            .insert(board_index, list_membership(&meta));
 
         for (sub_index, sub_dir) in recursions {
             self.save_board_dir(sub_index, &sub_dir)?;
@@ -995,5 +1121,79 @@ mod tests {
             vec!["backend".to_string(), "urgent".to_string()]
         );
         assert_eq!(extract_tags("No tags here"), Vec::<String>::new());
+    }
+
+    fn app_with_todo_and_done(dir: &Path) -> (App, String, String) {
+        let mut app = setup_test_app(dir.to_path_buf());
+        app.boards[0].lists.push(BoardList {
+            name: "To Do".to_string(),
+            items: vec![BoardItem::new("Task A"), BoardItem::new("Task B")],
+            ..Default::default()
+        });
+        app.boards[0].lists.push(BoardList {
+            name: "Done".to_string(),
+            ..Default::default()
+        });
+        app.save_board();
+        let id_a = app.boards[0].lists[0].items[0].id.clone();
+        let id_b = app.boards[0].lists[0].items[1].id.clone();
+        (app, id_a, id_b)
+    }
+
+    fn texts(list: &BoardList) -> Vec<&str> {
+        list.items.iter().map(|item| item.text.as_str()).collect()
+    }
+
+    #[test]
+    fn test_idle_sync_board_applies_external_move() {
+        let dir = temp_dir("idle_sync_move");
+        let (mut app, id_a, id_b) = app_with_todo_and_done(&dir);
+        app.redo.push_front(crate::BoardCommand::new(
+            0,
+            Box::new(crate::commands::ShuffleListCommand {
+                from_index: 0,
+                to_index: 1,
+                bookmark: crate::commands::SelectionBookmark {
+                    list: None,
+                    item: None,
+                },
+            }),
+        ));
+
+        fs::write(
+            dir.join("board.toml"),
+            format!(
+                "[[list]]\nname = \"To Do\"\nitems = [\"{id_b}\"]\n\n[[list]]\nname = \"Done\"\nitems = [\"{id_a}\"]\n"
+            ),
+        )
+        .unwrap();
+        app.idle_sync_board(0, &dir);
+
+        assert_eq!(texts(&app.boards[0].lists[0]), vec!["Task B"]);
+        assert_eq!(texts(&app.boards[0].lists[1]), vec!["Task A"]);
+        assert!(app.redo.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_save_keeps_external_move() {
+        let dir = temp_dir("save_keeps_move");
+        let (mut app, id_a, id_b) = app_with_todo_and_done(&dir);
+
+        fs::write(
+            dir.join("board.toml"),
+            format!(
+                "[[list]]\nname = \"To Do\"\nitems = [\"{id_b}\"]\n\n[[list]]\nname = \"Done\"\nitems = [\"{id_a}\"]\n"
+            ),
+        )
+        .unwrap();
+        app.save_board();
+
+        let on_disk = read_board_meta(&dir);
+        assert_eq!(on_disk.lists[0].items, vec![id_b]);
+        assert_eq!(on_disk.lists[1].items, vec![id_a]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
