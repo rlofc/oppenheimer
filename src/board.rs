@@ -47,6 +47,60 @@ impl Board {
         }
     }
 
+    pub fn move_page_down(&mut self) {
+        let target = self.index_a_page_down();
+        self.select_in_current_list(target);
+    }
+
+    pub fn move_page_up(&mut self) {
+        let target = self.index_a_page_up();
+        self.select_in_current_list(target);
+    }
+
+    fn select_in_current_list(&mut self, index: Option<usize>) {
+        if let Some(list) = self.current_list_mut() {
+            if let Some(index) = index {
+                list.set_selection_index(index);
+            }
+            list.set_selection();
+        }
+    }
+
+    fn index_a_page_down(&self) -> Option<usize> {
+        let list = self.current_list()?;
+        let selected = list.selected_item_index?;
+        let last = list.items.len().checked_sub(1)?;
+        let page = self.tasks_in_a_page(list.items.iter().skip(selected + 1));
+        Some((selected + page).min(last))
+    }
+
+    fn index_a_page_up(&self) -> Option<usize> {
+        let list = self.current_list()?;
+        let selected = list.selected_item_index?;
+        let page = self.tasks_in_a_page(list.items.iter().take(selected).rev());
+        Some(selected.saturating_sub(page))
+    }
+
+    /// How many of `items` fit in the current list's height, and at least one.
+    fn tasks_in_a_page<'a>(&self, items: impl Iterator<Item = &'a BoardItem>) -> usize {
+        // Keys can arrive before a list is first drawn, when it has no area.
+        let drawn_area = self
+            .current_list
+            .and_then(|list| self.column_item_areas.get(list + 1))
+            .filter(|area| area.width > 0);
+        let Some(area) = drawn_area else {
+            return 1;
+        };
+        let mut rows_left = area.height as usize;
+        let fitting = items
+            .map_while(|item| {
+                rows_left = rows_left.checked_sub(item.row_count(area.width as usize))?;
+                Some(())
+            })
+            .count();
+        fitting.max(1)
+    }
+
     pub fn move_right(&mut self) {
         if let Some(current) = self.current_list {
             if current < self.lists.len() - 1 {
@@ -316,6 +370,28 @@ impl Board {
             }
         }
         None
+    }
+
+    pub fn prioritize_selected_item_by_a_page(&self) -> Option<Box<dyn Command>> {
+        self.shuffle_selected_item_to(self.index_a_page_up()?)
+    }
+
+    pub fn deprioritize_selected_item_by_a_page(&self) -> Option<Box<dyn Command>> {
+        self.shuffle_selected_item_to(self.index_a_page_down()?)
+    }
+
+    fn shuffle_selected_item_to(&self, to_index: usize) -> Option<Box<dyn Command>> {
+        let list = self.current_list?;
+        let from_index = self.lists[list].selected_item_index?;
+        if to_index == from_index {
+            return None;
+        }
+        Some(Box::new(ShuffleItemCommand {
+            list,
+            from_index,
+            to_index,
+            bookmark: self.get_selection_bookmark(),
+        }))
     }
 
     pub fn move_to_prev_list(&mut self, index: usize) -> Option<Box<dyn Command>> {
@@ -1190,6 +1266,67 @@ mod tests {
                 .unwrap(),
             "item 1"
         );
+    }
+
+    /// One list of eight three-row tasks, drawn ten rows high, so three fit.
+    fn board_with_a_list_of_pages() -> Board {
+        let items = (1..=8).map(|n| BoardItem::new(&format!("item {n}")));
+        Board {
+            lists: vec![list_of(items.collect())],
+            current_list: Some(0),
+            column_item_areas: vec![Rect::new(0, 0, 2, 10), Rect::new(4, 0, 50, 10)],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn page_keys_move_by_the_tasks_that_fit_and_stop_at_the_ends() {
+        let mut board = board_with_a_list_of_pages();
+        let mut visited = Vec::new();
+        for _ in 0..4 {
+            board.move_page_down();
+            visited.push(board.get_current_selection_index());
+        }
+        for _ in 0..4 {
+            board.move_page_up();
+            visited.push(board.get_current_selection_index());
+        }
+        assert_eq!(visited, [3, 6, 7, 7, 4, 1, 0, 0]);
+    }
+
+    #[test]
+    fn a_page_holds_fewer_tasks_when_a_title_wraps() {
+        let mut board = board_with_a_list_of_pages();
+        board.lists[0].items[1].text = "word ".repeat(25);
+        board.move_page_down();
+        assert_eq!(board.get_current_selection_index(), 2);
+    }
+
+    #[test]
+    fn a_page_is_one_task_before_the_list_is_drawn() {
+        let mut board = board_with_a_list_of_pages();
+        board.column_item_areas.clear();
+        board.move_page_down();
+        assert_eq!(board.get_current_selection_index(), 1);
+    }
+
+    #[test]
+    fn moving_a_task_by_a_page_keeps_the_others_in_order() {
+        let mut board = board_with_a_list_of_pages();
+        let original: Vec<String> = texts(&board, 0).iter().map(|t| t.to_string()).collect();
+
+        let mut down = board.deprioritize_selected_item_by_a_page().unwrap();
+        down.apply(&mut Context::from_board(&mut board));
+        assert_eq!(
+            texts(&board, 0)[..5],
+            ["item 2", "item 3", "item 4", "item 1", "item 5"]
+        );
+        assert_eq!(board.get_current_selection_index(), 3);
+
+        down.revert(&mut Context::from_board(&mut board));
+        assert_eq!(texts(&board, 0), original);
+        assert_eq!(board.get_current_selection_index(), 0);
+        assert!(board.prioritize_selected_item_by_a_page().is_none());
     }
 
     fn boards_with_two_short_lists() -> Board {

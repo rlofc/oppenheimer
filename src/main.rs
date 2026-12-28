@@ -698,6 +698,8 @@ fn is_board_move(key: KeyEvent) -> bool {
                 | KeyCode::Right
                 | KeyCode::Up
                 | KeyCode::Down
+                | KeyCode::PageUp
+                | KeyCode::PageDown
                 | KeyCode::Char('h' | 'j' | 'k' | 'l')
         ),
         KeyModifiers::SHIFT => matches!(
@@ -1154,6 +1156,16 @@ impl App {
                                 KeyCode::Up | KeyCode::Char('k') => {
                                     self.prioritize_selected_item();
                                 }
+                                KeyCode::PageDown => {
+                                    let cmd =
+                                        self.active_board().deprioritize_selected_item_by_a_page();
+                                    self.apply_command(cmd);
+                                }
+                                KeyCode::PageUp => {
+                                    let cmd =
+                                        self.active_board().prioritize_selected_item_by_a_page();
+                                    self.apply_command(cmd);
+                                }
                                 KeyCode::Char('o') => {
                                     self.insert_list_to_board();
                                 }
@@ -1189,6 +1201,8 @@ impl App {
                                 KeyCode::Up | KeyCode::Char('k') => {
                                     self.active_board_mut().move_up()
                                 }
+                                KeyCode::PageDown => self.active_board_mut().move_page_down(),
+                                KeyCode::PageUp => self.active_board_mut().move_page_up(),
                                 KeyCode::Right | KeyCode::Char('l') => {
                                     self.active_board_mut().move_right()
                                 }
@@ -1342,6 +1356,17 @@ impl App {
     fn active_board_mut(&mut self) -> &mut Board {
         let index = self.active_board_index();
         &mut self.boards[index]
+    }
+
+    fn apply_command(&mut self, cmd: Option<Box<dyn Command>>) {
+        if let Some(mut cmd) = cmd {
+            let mut context = self.make_context();
+            cmd.apply(&mut context);
+            self.undo
+                .push_front(BoardCommand::new(self.active_board_index(), cmd));
+            self.save_board();
+            self.redo.clear();
+        }
     }
 
     fn prioritize_selected_item(&mut self) {
@@ -2205,9 +2230,11 @@ mod tests {
 
         assert!(is_move(KeyCode::Char('k'), KeyModifiers::CONTROL));
         assert!(is_move(KeyCode::Right, KeyModifiers::CONTROL));
+        assert!(is_move(KeyCode::PageUp, KeyModifiers::CONTROL));
         assert!(is_move(KeyCode::Char('L'), KeyModifiers::SHIFT));
         assert!(!is_move(KeyCode::Char('k'), KeyModifiers::NONE));
         assert!(!is_move(KeyCode::Down, KeyModifiers::NONE));
+        assert!(!is_move(KeyCode::PageDown, KeyModifiers::NONE));
         assert!(!is_move(KeyCode::Char('d'), KeyModifiers::CONTROL));
         assert!(!is_move(KeyCode::Char('N'), KeyModifiers::SHIFT));
     }

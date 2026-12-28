@@ -105,12 +105,14 @@ If a `.templates` folder exists in the current directory, its `default.md` is us
 | `d`                            | Delete an item                |
 | `Down` or `j`                  | Move down                     |
 | `Up` or `k`                    | Move up                       |
+| `PageUp` / `PageDown`          | Move up or down a page        |
 | `Right` or `l`                 | Move right                    |
 | `Left` or `h`                  | Move left                     |
 | `Ctrl + Left` or `Ctrl + h`    | Move item to previous list    |
 | `Ctrl + Right` or `Ctrl + l`   | Move item to next list        |
 | `Ctrl + Down` or `Ctrl + j`    | Deprioritize selected item    |
 | `Ctrl + Up` or `Ctrl + k`      | Prioritize selected item      |
+| `Ctrl + PageUp` / `Ctrl + PageDown` | Move item up or down a page |
 | `Shift + Left` or `Shift + h`  | Shuffle list forward          |
 | `Shift + Right` or `Shift + l` | Shuffle list back             |
 | `Enter`                        | Edit current item             |

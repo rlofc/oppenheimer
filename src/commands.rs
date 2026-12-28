@@ -232,13 +232,15 @@ pub struct ShuffleItemCommand {
 impl Command for ShuffleItemCommand {
     fn apply(&mut self, context: &mut Context) {
         let current_list = &mut context.board.lists[self.list];
-        current_list.items.swap(self.from_index, self.to_index);
+        let item = current_list.items.remove(self.from_index);
+        current_list.items.insert(self.to_index, item);
         current_list.set_selection_index(self.to_index);
         current_list.set_selection();
     }
     fn revert(&mut self, context: &mut Context) {
         let current_list = &mut context.board.lists[self.list];
-        current_list.items.swap(self.to_index, self.from_index);
+        let item = current_list.items.remove(self.to_index);
+        current_list.items.insert(self.from_index, item);
         self.bookmark.select(context.board);
     }
 }
