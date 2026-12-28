@@ -113,6 +113,7 @@ If a `.templates` folder exists in the current directory, its `default.md` is us
 | `Shift + Right` or `Shift + l` | Shuffle list back             |
 | `Enter`                        | Edit current item             |
 | `Space`                        | Toggle current item selection |
+| `Shift + d` or `D`             | Sweep every done item outside the last list into it, nearest list first, each stacked on top of the last |
 | `Tab`                          | Open item sub-board           |
 | `Esc`                          | Go back to the previous board; clears a lingering search highlight |
 | `/`                            | Search                        |

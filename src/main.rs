@@ -859,6 +859,7 @@ impl App {
                                 }
                                 KeyCode::Char('C') => self.copy_selected_item_title_with_id(),
                                 KeyCode::Char('O') => self.insert_item_before_current_selection(),
+                                KeyCode::Char('D') => self.collect_done_items(),
                                 KeyCode::Char('N') => self.active_board_mut().goto_prev_highlight(),
                                 _ => {}
                             }
@@ -1273,6 +1274,18 @@ impl App {
     fn toggle_selected_item(&mut self) {
         self.refresh_current_item();
         if let Some(mut cmd) = self.active_board_mut().toggle_selected_item() {
+            let mut context = self.make_context();
+            cmd.apply(&mut context);
+            self.undo
+                .push_front(BoardCommand::new(self.active_board_index(), cmd));
+            self.save_board();
+            self.redo.clear();
+        }
+    }
+
+    fn collect_done_items(&mut self) {
+        self.refresh_current_item();
+        if let Some(mut cmd) = self.active_board_mut().collect_done_items() {
             let mut context = self.make_context();
             cmd.apply(&mut context);
             self.undo

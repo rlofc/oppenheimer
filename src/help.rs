@@ -38,6 +38,7 @@ pub fn show_help_popup(frame: &mut Frame) {
         ("Ctrl-o", "Add new list to the current board"),
         ("Ctrl-d", "Delete the current list"),
         ("Space", "Toggle current item strikethrough"),
+        ("Shift-d", "Sweep all done items into the last list"),
         ("/", "Search for items"),
         ("n", "Jump to the next search match"),
         ("Shift-n", "Jump to the previous search match"),

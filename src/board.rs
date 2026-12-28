@@ -358,6 +358,34 @@ impl Board {
         None
     }
 
+    /// `None` when there's nothing to sweep, to keep that out of the undo
+    /// history.
+    pub fn collect_done_items(&mut self) -> Option<Box<dyn Command>> {
+        let last_list = self.lists.len().checked_sub(1)?;
+        let moves: Vec<(usize, usize)> = (0..last_list)
+            .rev()
+            .flat_map(|list| {
+                self.lists[list]
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| item.done)
+                    .map(move |(index, _)| (list, index))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+
+        if moves.is_empty() {
+            return None;
+        }
+
+        Some(Box::new(CollectDoneItemsCommand {
+            moves,
+            to_list: last_list,
+            bookmark: self.get_selection_bookmark(),
+        }))
+    }
+
     pub fn insert_item_to_current_list(&mut self) -> Option<Box<dyn StagedCommand>> {
         self.current_list
             .map(|current_list| {
@@ -836,6 +864,140 @@ mod tests {
             self.clipboard = Some(content);
             self
         }
+    }
+
+    fn done(text: &str) -> BoardItem {
+        let mut item = BoardItem::new(text);
+        item.done = true;
+        item
+    }
+
+    fn list_of(items: Vec<BoardItem>) -> BoardList {
+        BoardList {
+            items,
+            selected_item_index: Some(0),
+            ..Default::default()
+        }
+    }
+
+    fn texts(board: &Board, list: usize) -> Vec<&str> {
+        board.lists[list]
+            .items
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect()
+    }
+
+    fn board_with_done_items() -> Board {
+        Board {
+            lists: vec![
+                list_of(vec![
+                    done("a-done-top"),
+                    BoardItem::new("a-open"),
+                    done("a-done-bottom"),
+                ]),
+                list_of(vec![BoardItem::new("b-open"), done("b-done")]),
+                list_of(vec![done("c-done"), BoardItem::new("c-open")]),
+                list_of(vec![BoardItem::new("already-here")]),
+            ],
+            current_list: Some(0),
+            ..Default::default()
+        }
+    }
+
+    fn sweep(board: &mut Board) -> Box<dyn Command> {
+        let mut cmd = board.collect_done_items().expect("expected a sweep");
+        let mut context = Context::from_board(board);
+        cmd.apply(&mut context);
+        cmd
+    }
+
+    #[test]
+    fn test_sweep_stacks_done_items_in_reverse_priority_order() {
+        let mut board = board_with_done_items();
+        sweep(&mut board);
+
+        // The sweep starts at the list nearest the last one, and stacks each
+        // task on top of the one before.
+        assert_eq!(
+            texts(&board, 3),
+            vec![
+                "a-done-bottom",
+                "a-done-top",
+                "b-done",
+                "c-done",
+                "already-here",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_sweep_leaves_open_items_and_the_last_list_alone() {
+        let mut board = board_with_done_items();
+        let last = done("last-list-done");
+        board.lists[3].items.push(last);
+        sweep(&mut board);
+
+        assert_eq!(texts(&board, 0), vec!["a-open"]);
+        assert_eq!(texts(&board, 1), vec!["b-open"]);
+        assert_eq!(texts(&board, 2), vec!["c-open"]);
+        assert_eq!(*texts(&board, 3).last().unwrap(), "last-list-done");
+    }
+
+    #[test]
+    fn test_sweep_is_undoable() {
+        let mut board = board_with_done_items();
+        let before: Vec<Vec<&str>> = (0..4).map(|l| texts(&board, l)).collect();
+        let before: Vec<Vec<String>> = before
+            .iter()
+            .map(|l| l.iter().map(|t| t.to_string()).collect())
+            .collect();
+
+        let mut cmd = sweep(&mut board);
+        let mut context = Context::from_board(&mut board);
+        cmd.revert(&mut context);
+
+        let after: Vec<Vec<String>> = (0..4)
+            .map(|l| texts(&board, l).iter().map(|t| t.to_string()).collect())
+            .collect();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn test_sweep_moves_the_selection_to_the_last_list() {
+        let mut board = board_with_done_items();
+        board.lists[0].set_selection_index(2);
+        sweep(&mut board);
+
+        assert_eq!(board.current_list, Some(3));
+        assert_eq!(board.get_current_selection_index(), 0);
+        assert_eq!(board.lists[0].selected_item_index, Some(0), "row 2 is gone");
+    }
+
+    #[test]
+    fn test_sweep_is_a_no_op_without_done_items_outside_the_last_list() {
+        let mut board = Board {
+            lists: vec![
+                list_of(vec![BoardItem::new("open")]),
+                list_of(vec![done("already-done")]),
+            ],
+            current_list: Some(0),
+            ..Default::default()
+        };
+        assert!(board.collect_done_items().is_none());
+    }
+
+    #[test]
+    fn test_sweep_is_a_no_op_on_a_single_list_board() {
+        let mut board = Board {
+            lists: vec![list_of(vec![done("done")])],
+            current_list: Some(0),
+            ..Default::default()
+        };
+        assert!(board.collect_done_items().is_none());
+
+        let mut empty = Board::default();
+        assert!(empty.collect_done_items().is_none());
     }
 
     fn board_with_matches() -> Board {

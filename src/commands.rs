@@ -371,3 +371,68 @@ impl Command for PasteItemCommand {
         self.bookmark.select_with_offset(context.board, -1);
     }
 }
+
+/// Stacks the done tasks onto the last list. `moves` has their places in the
+/// order they're taken, so the last one ends up on top.
+pub struct CollectDoneItemsCommand {
+    pub moves: Vec<(usize, usize)>,
+    pub to_list: usize,
+    pub bookmark: SelectionBookmark,
+}
+
+impl Command for CollectDoneItemsCommand {
+    fn apply(&mut self, context: &mut Context) {
+        let taken: Vec<BoardItem> = self
+            .moves
+            .iter()
+            .map(|(list, index)| context.board.lists[*list].items[*index].clone())
+            .collect();
+
+        // From the end of each list, so that the indices to come stay valid.
+        for (list, index) in self.moves.iter().rev() {
+            context.board.lists[*list].items.remove(*index);
+        }
+
+        for item in taken {
+            context.board.lists[self.to_list].items.insert(0, item);
+        }
+
+        clamp_selections(context.board);
+        context.board.current_list = Some(self.to_list);
+        context.board.lists[self.to_list].set_selection_index(0);
+        context.board.lists[self.to_list].set_selection();
+    }
+
+    fn revert(&mut self, context: &mut Context) {
+        let mut taken: Vec<BoardItem> = context.board.lists[self.to_list]
+            .items
+            .drain(0..self.moves.len())
+            .collect();
+        // The first one taken is at the bottom, so this gives the order of
+        // `moves`.
+        taken.reverse();
+
+        for ((list, index), item) in self.moves.iter().zip(taken) {
+            context.board.lists[*list].items.insert(*index, item);
+        }
+        self.bookmark.select(context.board);
+    }
+}
+
+/// A selection past the end of a shortened list panics where it's read.
+fn clamp_selections(board: &mut Board) {
+    for list in board.lists.iter_mut() {
+        if let Some(index) = list.selected_item_index {
+            list.set_selection_index(index);
+        }
+        let stale = list
+            .state
+            .borrow()
+            .selected()
+            .is_some_and(|index| index >= list.items.len());
+        if stale {
+            let index = list.selected_item_index;
+            list.state.borrow_mut().select(index);
+        }
+    }
+}
