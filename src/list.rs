@@ -137,7 +137,11 @@ impl BoardItem {
                 }
             }
             let line = if self.done {
-                line.dim().crossed_out()
+                // Strike the spans, not the line: a line's style fills its row.
+                for span in &mut line.spans {
+                    span.style = span.style.crossed_out();
+                }
+                line.dim()
             } else {
                 line
             };
@@ -212,7 +216,7 @@ impl BoardItem {
 
         let try_fit = |line: &mut Line<'static>, used: &mut usize, span: Span<'static>| {
             let sep = if *used == 0 { 0 } else { 1 };
-            let width = span.content.chars().count();
+            let width = span.width();
             if *used + sep + width > max_width {
                 return;
             }
@@ -242,12 +246,23 @@ impl BoardItem {
                 "[CLAIMED]".to_string().fg(Color::Red).bold(),
             );
         }
+        let glyphs: Vec<Span<'static>> = styles
+            .tag_glyphs
+            .iter()
+            .filter(|tag_glyph| tag_glyph.matches(&self.text))
+            .map(|tag_glyph| tag_glyph.glyph.clone().fg(styles.tag.fg))
+            .collect();
         if let Some(created_at) = self.created_at {
-            try_fit(
-                &mut line,
-                &mut used,
-                format!("[{}]", created_at.format("%Y-%m-%d %H:%M")).fg(styles.tag_hashsign.fg),
-            );
+            let date =
+                format!("[{}]", created_at.format("%Y-%m-%d %H:%M")).fg(styles.tag_hashsign.fg);
+            // Leave the date out rather than the glyphs that follow it.
+            let glyphs_width: usize = glyphs.iter().map(|glyph| 1 + glyph.width()).sum();
+            if used + 1 + date.width() + glyphs_width <= max_width {
+                try_fit(&mut line, &mut used, date);
+            }
+        }
+        for glyph in glyphs {
+            try_fit(&mut line, &mut used, glyph);
         }
 
         line
@@ -550,6 +565,25 @@ mod tests {
     }
 
     #[test]
+    fn a_done_task_is_struck_through_only_along_its_text() {
+        let mut item = BoardItem::new("Fix login #bug");
+        item.done = true;
+        let header_and_two_title_rows = Rect::new(0, 0, 12, 3);
+        let mut buffer = Buffer::empty(header_and_two_title_rows);
+
+        item.styled_text(0, 1, 12, false, false, &config::Styles::default())
+            .render(header_and_two_title_rows, &mut buffer);
+
+        let struck: String = buffer
+            .content
+            .iter()
+            .filter(|cell| cell.modifier.contains(Modifier::CROSSED_OUT))
+            .map(|cell| cell.symbol())
+            .collect();
+        assert_eq!(struck, "▍Fix login▍#bug");
+    }
+
+    #[test]
     fn marking_a_task_changes_only_its_fringe_color() {
         let styles = config::Styles::default();
         let unmarked = BoardItem::new("Fix login #urgent");
@@ -565,6 +599,42 @@ mod tests {
         );
         assert_ne!(styles.fringe_marked.fg, styles.fringe_on.fg);
         assert_ne!(styles.fringe_marked.fg, styles.fringe_off.fg);
+    }
+
+    fn header_of(title: &str, claimed: bool, column_width: usize) -> String {
+        let mut item = BoardItem::new(title);
+        item.id = "marbek42".to_string();
+        item.created_at = "2026-12-26T12:00:00Z".parse().ok();
+        item.claimed = claimed.then(|| "claude".to_string());
+        row_texts(&item, column_width)[0].clone()
+    }
+
+    #[test]
+    fn tag_glyphs_end_the_header_in_config_order() {
+        assert_eq!(
+            header_of("Login fails #critical #bug", true, 50),
+            "[#1] [marbek42] [CLAIMED] [2026-12-26 12:00] \u{f188} \u{f071}"
+        );
+        assert_eq!(
+            header_of("Login fails #critical", false, 50),
+            "[#1] [marbek42] [2026-12-26 12:00] \u{f071}"
+        );
+        assert_eq!(
+            header_of("Login page #feature", false, 50),
+            "[#1] [marbek42] [2026-12-26 12:00]"
+        );
+    }
+
+    #[test]
+    fn a_narrow_header_drops_the_date_before_a_tag_glyph() {
+        let without_glyph = "[#1] [marbek42] [2026-12-26 12:00]";
+        let width = without_glyph.len();
+
+        assert_eq!(header_of("Login page", false, width), without_glyph);
+        assert_eq!(
+            header_of("Login fails #bug", false, width),
+            "[#1] [marbek42] \u{f188}"
+        );
     }
 
     #[test]

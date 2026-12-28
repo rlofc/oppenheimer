@@ -198,6 +198,32 @@ Each style can have a foreground (`fg`) and a background (`bg`) color.
 
 - **`progress_complete`**, **`progress_high`**, **`progress_low`**: Foreground colors for the `(undone/total)` counter on a list's title. `progress_complete` (dark grey) is used when nothing is outstanding, and greys the list name out along with the counter; an empty list gets the grey counter but keeps its name legible, so a fresh board doesn't read as finished. `progress_high` (light green) is at least half done, `progress_low` (light yellow) is the rest. Single colors rather than `fg`/`bg` pairs, like `highlight_bg`.
 
+- **`tag_glyphs`**: Glyphs shown at the end of an item's header line when its title has a matching tag, see below.
+
+#### Tag glyphs
+
+Each `[[Board.Styles.tag_glyphs]]` entry gives a tag its glyph. They show in the order they're listed, in the `tag` color. Tags match in any case. Without any entries you get these four:
+
+```toml
+[[Board.Styles.tag_glyphs]]
+tag = "bug"
+glyph = "\uf188"
+
+[[Board.Styles.tag_glyphs]]
+tag = "critical"
+glyph = "\uf071"
+
+[[Board.Styles.tag_glyphs]]
+tag = "urgent"
+glyph = "\U000f00f0"
+
+[[Board.Styles.tag_glyphs]]
+tag = "wontfix"
+glyph = "\uf1f8"
+```
+
+These need a terminal font patched with [Nerd Fonts](https://www.nerdfonts.com). Any other character works too, typed as is. Your own entries replace the default ones, so keep the four above if you still want them. For no glyphs at all, set `tag_glyphs = []` under `[Board.Styles]`.
+
 ### `IdConfig`
 
 Task ids are the `<id>.md` file names on disk, the `[id]` shown on an item's header line, and what `claim`/`close` and the agent workflow's branch names are written in terms of. `[Ids]` picks how new ones are minted.
