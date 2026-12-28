@@ -187,6 +187,8 @@ Each style can have a foreground (`fg`) and a background (`bg`) color.
 
 - **`highlight_bg`**: Background color for items matching a committed search. Unlike the other entries this is a single color rather than an `fg`/`bg` pair, defaulting to a dark teal (`24`).
 
+- **`progress_complete`**, **`progress_high`**, **`progress_low`**: Foreground colors for the `(undone/total)` counter on a list's title. `progress_complete` (dark grey) is used when nothing is outstanding, and greys the list name out along with the counter; an empty list gets the grey counter but keeps its name legible, so a fresh board doesn't read as finished. `progress_high` (light green) is at least half done, `progress_low` (light yellow) is the rest. Single colors rather than `fg`/`bg` pairs, like `highlight_bg`.
+
 ### `IdConfig`
 
 Task ids are the `<id>.md` file names on disk, the `[id]` shown on an item's header line, and what `claim`/`close` and the agent workflow's branch names are written in terms of. `[Ids]` picks how new ones are minted.

@@ -241,6 +241,14 @@ pub struct BoardList {
 }
 
 impl BoardList {
+    /// Returns `(undone, total)`.
+    pub fn progress(&self) -> (usize, usize) {
+        (
+            self.items.iter().filter(|item| !item.done).count(),
+            self.items.len(),
+        )
+    }
+
     pub fn select_previous(&mut self) {
         if let Some(selected_item_index) = self.selected_item_index {
             if selected_item_index > 0 {

@@ -97,10 +97,29 @@ pub struct Styles {
     /// Background of the tasks that match a committed search.
     #[serde(default = "default_highlight_bg", with = "color_serde")]
     pub highlight_bg: Color,
+    /// The colors of a list's `(undone/total)`, picked by `progress_color`.
+    #[serde(default = "default_progress_complete", with = "color_serde")]
+    pub progress_complete: Color,
+    #[serde(default = "default_progress_high", with = "color_serde")]
+    pub progress_high: Color,
+    #[serde(default = "default_progress_low", with = "color_serde")]
+    pub progress_low: Color,
 }
 
 fn default_highlight_bg() -> Color {
     Color::Indexed(24)
+}
+
+fn default_progress_complete() -> Color {
+    Color::DarkGray
+}
+
+fn default_progress_high() -> Color {
+    Color::LightGreen
+}
+
+fn default_progress_low() -> Color {
+    Color::LightYellow
 }
 
 impl Default for Styles {
@@ -118,6 +137,9 @@ impl Default for Styles {
                 bg: Color::Indexed(235),
             },
             highlight_bg: default_highlight_bg(),
+            progress_complete: default_progress_complete(),
+            progress_high: default_progress_high(),
+            progress_low: default_progress_low(),
         }
     }
 }

@@ -7,7 +7,7 @@ use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
     style::{Color, Style, Stylize},
-    text::Line,
+    text::{Line, Span},
     widgets::{List, ListItem, ListState, Paragraph},
 };
 
@@ -730,9 +730,20 @@ impl Board {
 
         for (i, list) in self.lists.iter().enumerate() {
             let col = columns_top[i + 1];
+            let (undone, total) = list.progress();
+            let counter = progress_color(undone, total, &self.config.styles);
+            // An empty list isn't finished, or a new board would be all grey.
+            let is_finished = total > 0 && undone == 0;
+            let title = vec![
+                Span::raw(format!("{} ", list.name.to_uppercase()))
+                    .apply_if(is_finished, |s| s.fg(counter)),
+                // On the span, so that the header's color on the line doesn't
+                // replace it.
+                Span::raw(format!("({undone}/{total})")).fg(counter),
+            ];
             let lines = vec![
                 Line::raw(""),
-                Line::from(list.name.clone().to_uppercase())
+                Line::from(title)
                     .fg(self.config.styles.header.fg)
                     .bg(self.config.styles.header.bg)
                     .bold()
@@ -779,6 +790,23 @@ trait ApplyIf: Sized {
 impl ApplyIf for Line<'_> {
     fn apply_if<F: FnOnce(Self) -> Self>(self, condition: bool, f: F) -> Self {
         if condition { f(self) } else { self }
+    }
+}
+
+impl ApplyIf for Span<'_> {
+    fn apply_if<F: FnOnce(Self) -> Self>(self, condition: bool, f: F) -> Self {
+        if condition { f(self) } else { self }
+    }
+}
+
+pub fn progress_color(undone: usize, total: usize, styles: &Styles) -> Color {
+    let done = total - undone;
+    if undone == 0 {
+        styles.progress_complete
+    } else if done >= undone {
+        styles.progress_high
+    } else {
+        styles.progress_low
     }
 }
 
@@ -998,6 +1026,34 @@ mod tests {
 
         let mut empty = Board::default();
         assert!(empty.collect_done_items().is_none());
+    }
+
+    #[test]
+    fn test_progress_counts_only_undone_items() {
+        let list = list_of(vec![
+            done("finished"),
+            BoardItem::new("open"),
+            BoardItem::new("also open"),
+        ]);
+        assert_eq!(list.progress(), (2, 3));
+        assert_eq!(BoardList::default().progress(), (0, 0));
+    }
+
+    #[test]
+    fn test_progress_color_greys_out_a_finished_list() {
+        let styles = Styles::default();
+        assert_eq!(progress_color(0, 4, &styles), styles.progress_complete);
+        let empty_list = progress_color(0, 0, &styles);
+        assert_eq!(empty_list, styles.progress_complete);
+    }
+
+    #[test]
+    fn test_progress_color_turns_on_the_half_way_mark() {
+        let styles = Styles::default();
+        assert_eq!(progress_color(2, 4, &styles), styles.progress_high);
+        assert_eq!(progress_color(1, 4, &styles), styles.progress_high);
+        assert_eq!(progress_color(3, 4, &styles), styles.progress_low);
+        assert_eq!(progress_color(4, 4, &styles), styles.progress_low);
     }
 
     fn board_with_matches() -> Board {
