@@ -137,7 +137,7 @@ Whenever you notice a new TODO, gap, bug, caveat, or any other actionable follow
 - `oppenheimer {board_name} move <task_id_or_path> --list=name` - moves a task to the end of list `name` (case-insensitive) and prints its file path. Moving it to the list it's already in changes nothing. Fails, listing the board's lists, if there's no such list.
 - `oppenheimer {board_name} status <task_id_or_path> "short status"` - appends a status line to a task. The board shows the task's latest line under its title until it's closed. Lines are kept in `{board_name}/.status/`, which git ignores. Run from a git worktree, it posts to the same board in the main checkout.
 - `oppenheimer {board_name} close --id=<task_id_or_path>` - marks a task as done and prints its file path. `<task_id_or_path>` accepts either the bare id or a full path. Where plans are recorded, it refuses a task without one (see Recording the plan).
-- `oppenheimer {board_name} next [--list=name]` - prints the path of the first OPEN, unclaimed task in `--list` (or a list named "next"/"todo" if omitted), and nothing (non-zero exit) if there isn't one. Read-only.
+- `oppenheimer {board_name} next [--list=name]` - prints the path of the first OPEN, unclaimed task in `--list` (or a list named "next"/"todo" if omitted), and nothing (non-zero exit) if there isn't one. Tasks under the list's divider don't count. Read-only.
 
 ## Workflow
 
@@ -154,6 +154,8 @@ If you're told which task to work on, use that one. If you're asked what to work
     oppenheimer {board_name} next
 
 This prints the path of the first OPEN, unclaimed task in a list named "next" or "todo" (whichever exists, case-insensitive), or nothing (non-zero exit) if there isn't one - add `--list=name` to pick from a specific list instead.
+
+A list can have a divider: the user put off the tasks under it. If `next` says only those are left, tell the user and stop. Don't pick one of them from `print` unless the user names it.
 
 Either way, before you start implementation, claim the task:
 
@@ -317,7 +319,8 @@ board's `{board_name}/` folder.
 - Otherwise, list the boards with `find . -path '*/{board_name}/board.toml'`
   and run `oppenheimer {board_name} next` on each. If exactly one prints a
   task, take it. If several do, list each board with its candidate (id +
-  title) and ask the user which to pick. If none do, say so and stop.
+  title) and ask the user which to pick. If none do, say so and stop. That
+  includes a list whose only open tasks are under its divider.
 
 ## Picking it up
 
@@ -1045,7 +1048,8 @@ impl App {
             .find_map(|list| list.items.iter_mut().find(|item| item.id == task_id))
     }
 
-    /// `Ok(None)` when no task is free.
+    /// `Ok(None)` when no task is free. An error when the only free ones are
+    /// under the divider.
     fn next_task(board_dir: PathBuf, list_filter: Option<&str>) -> Result<Option<PathBuf>, String> {
         if !board_dir.exists() {
             return Err(format!("Board '{}' does not exist.", board_dir.display()));
@@ -1070,11 +1074,19 @@ impl App {
                 })?,
         };
 
-        let item = target_list
-            .items
-            .iter()
-            .find(|item| !item.done && item.claimed.is_none());
-        Ok(item.map(|item| root_dir.join(format!("{}.md", item.id))))
+        let is_free = |item: &&BoardItem| !item.done && item.claimed.is_none();
+        let tasks_above = target_list.divider.unwrap_or(target_list.items.len());
+        let (above, under) = target_list.items.split_at(tasks_above);
+        if let Some(item) = above.iter().find(is_free) {
+            return Ok(Some(root_dir.join(format!("{}.md", item.id))));
+        }
+        if under.iter().any(|item| is_free(&item)) {
+            return Err(format!(
+                "No open, unclaimed task above the divider in '{}'. Those under it can wait.",
+                target_list.name
+            ));
+        }
+        Ok(None)
     }
 
     fn print_board(

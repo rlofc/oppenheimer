@@ -111,7 +111,7 @@ If the plan is a drawing or another file, put a `Blueprint: <path>` line in plac
 - `oppenheimer <board_name> move <task_id_or_path> --list=name` moves a task to the end of that list.
 - `oppenheimer <board_name> status <task_id_or_path> "running tests"` posts a status line, shown under the task's title until it's closed. Lines are kept in `<board_name>/.status/`, which git ignores. From a git worktree it posts to the same board in the main checkout.
 - `oppenheimer <board_name> close --id=<task_id_or_path>` marks a task done. Idempotent. Where [plans are recorded](#recording-plans), it refuses a task whose plan is missing or doesn't list its changes.
-- `oppenheimer <board_name> next [--list=name]` prints the first OPEN, unclaimed task in "next" or "todo".
+- `oppenheimer <board_name> next [--list=name]` prints the first OPEN, unclaimed task in "next" or "todo". It stops at the list's [divider](#dividers).
 - `oppenheimer <board_name> migrate <old_board.md>` converts a pre-0.6 single-file board into a board folder. See [Moving from 0.5.x to 0.6](#moving-from-05x-to-06).
 - `oppenheimer <board_name> install-skill` installs the Claude Code skill, wired to this board.
 - `oppenheimer <board_name> install-templates` installs `.templates/default.md` with the Story and Specification skeleton.
@@ -177,6 +177,8 @@ Each list has one divider, a line that splits it in two, e.g. into what's next a
 
 - A divider stays at the end of its list until you place it. New items go above it.
 - Once placed, it keeps its spot between the items around it. An item moved with `Ctrl + Up` or `Ctrl + Down` crosses it as if it were a row, without passing any other item. While dividers are hidden, moves don't stop at them.
+- While dividers are shown, everything below them is dimmed.
+- `oppenheimer <board_name> next` never returns an item below a placed divider, shown or hidden. When only those are left, it says so and exits non-zero.
 - With the divider placed under the last item, whatever is added or moved to the end of the list lands below it.
 
 `board.toml` stores a placed divider as `divider_after`, the id of the item above it, left empty when the divider is at the top.

@@ -5,10 +5,7 @@ use std::time::SystemTime;
 use chrono::{DateTime, Utc};
 
 use crate::config;
-use ratatui::{
-    prelude::*,
-    widgets::{ListItem, ListState},
-};
+use ratatui::{prelude::*, widgets::ListState};
 
 pub fn wrapping_presets(o: textwrap::Options) -> textwrap::Options {
     o.break_words(false)
@@ -268,25 +265,6 @@ impl BoardItem {
 
         line
     }
-
-    pub fn render(
-        &'_ self,
-        index: usize,
-        number_width: usize,
-        column_width: usize,
-        is_dimmable: bool,
-        is_highlighted: bool,
-        styles: &config::Styles,
-    ) -> ListItem<'_> {
-        ListItem::new(self.styled_text(
-            index,
-            number_width,
-            column_width,
-            is_dimmable,
-            is_highlighted,
-            styles,
-        ))
-    }
 }
 
 /// Lines the status up with the title text, which starts after the fringe.
@@ -297,6 +275,13 @@ fn wrap_status(status: &str, column_width: usize) -> Vec<std::borrow::Cow<'_, st
         .saturating_sub(STATUS_INDENT.chars().count())
         .max(1);
     textwrap::wrap(status, textwrap::Options::new(width).break_words(true))
+}
+
+/// Dims every span, even those kept bright on a dimmed item.
+pub fn dim_all(text: &mut Text) {
+    for span in text.lines.iter_mut().flat_map(|line| &mut line.spans) {
+        span.style = span.style.dim();
+    }
 }
 
 /// Stays bright on a dimmed trailing item, so a status is seen at a glance.

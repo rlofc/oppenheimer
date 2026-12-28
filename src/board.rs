@@ -224,6 +224,29 @@ impl Board {
             .collect()
     }
 
+    fn item_text(
+        &self,
+        list: usize,
+        index: usize,
+        number_width: usize,
+        is_dimmable: bool,
+        is_highlighted: bool,
+    ) -> Text<'_> {
+        let list = &self.lists[list];
+        let mut text = list.items[index].styled_text(
+            index,
+            number_width,
+            list.width as usize,
+            is_dimmable,
+            is_highlighted,
+            &self.config.styles,
+        );
+        if self.show_dividers && !list.is_above_divider(index) {
+            dim_all(&mut text);
+        }
+        text
+    }
+
     /// perf: tasks outside `on_screen`, positions in `shown`, stay empty.
     /// Styling all 1,068 tasks of a board takes 40 ms a frame instead of 3.3.
     fn render_items(
@@ -249,7 +272,6 @@ impl Board {
 
         let highlight = self.highlight.to_lowercase();
 
-        let column_width = self.lists[list].width as usize;
         let max_index = if Some(list) == self.current_list {
             self.editing_item_index.unwrap_or(usize::MAX)
         } else {
@@ -264,16 +286,15 @@ impl Board {
                 if !on_screen.contains(&position) {
                     return ListItem::new(Text::default());
                 }
-                let i = &self.lists[list].items[index];
-                let is_highlighted = !highlight.is_empty() && i.matches(&highlight);
-                i.render(
+                let item = &self.lists[list].items[index];
+                let is_highlighted = !highlight.is_empty() && item.matches(&highlight);
+                ListItem::new(self.item_text(
+                    list,
                     index,
                     number_width,
-                    column_width,
                     is_dimmable(position),
                     is_highlighted,
-                    &self.config.styles,
-                )
+                ))
             })
             .collect()
     }
@@ -922,7 +943,6 @@ impl Board {
             .copied()
             .unwrap_or_default();
         let column_width = list.width as usize;
-        let styles = &self.config.styles;
 
         let list_state = &list.state.borrow();
         let first_item_index = list_state.offset();
@@ -962,14 +982,8 @@ impl Board {
             }
             let item = &list.items[j];
             let is_highlighted = !highlight.is_empty() && item.matches(&highlight);
-            let styled_text = item.styled_text(
-                j,
-                number_width,
-                column_width,
-                is_dimmable(j),
-                is_highlighted,
-                styles,
-            );
+            let styled_text =
+                self.item_text(list_idx, j, number_width, is_dimmable(j), is_highlighted);
 
             for line in styled_text.lines.iter() {
                 if cursor_y >= item_area.y + item_area.height {
@@ -1140,6 +1154,7 @@ pub fn render_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Modifier;
     use ratatui::{Terminal, backend::TestBackend};
     use std::cell::RefCell;
 
@@ -2221,6 +2236,63 @@ mod tests {
             board.show_dividers = false;
             assert_eq!(divider_rows(&mut board, None), [0; 0], "{divider:?}");
         }
+    }
+
+    fn dimmed_titles(board: &mut Board, edit_rect: Option<Rect>) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(54, 30)).unwrap();
+        let frame = terminal
+            .draw(|frame| {
+                board.draw(frame, frame.area());
+                if let Some(rect) = edit_rect {
+                    board.render_items_below_edit(frame, rect);
+                }
+            })
+            .unwrap();
+        let column = board.column_item_areas[1];
+        let mut dimmed = String::new();
+        for title in column
+            .rows()
+            .filter(|row| frame.buffer[(row.x, row.y)].symbol() == "▍")
+        {
+            let task = Rect::new(title.x, title.y - 1, title.width, 3);
+            let is_dim = |position| frame.buffer[position].modifier.contains(Modifier::DIM);
+            let mut texts = task
+                .positions()
+                .filter(|p| !" ─".contains(frame.buffer[*p].symbol()));
+            let name = frame.buffer[(title.x + 1, title.y)].symbol();
+            if is_dim((title.x, title.y).into()) {
+                assert!(texts.all(is_dim), "{name} is only partly dimmed");
+                dimmed.push_str(name);
+            } else {
+                assert!(!texts.any(is_dim), "{name} is partly dimmed");
+            }
+        }
+        dimmed
+    }
+
+    #[test]
+    fn everything_under_a_shown_divider_is_dimmed() {
+        for (divider, expected) in [
+            (Some(0), "abcd"),
+            (Some(2), "cd"),
+            (Some(4), ""),
+            (None, ""),
+        ] {
+            let mut board = board_with_divider("abcd", divider, 2);
+            board.lists[0].items[1].status = Some("running tests".to_string());
+            board.lists[0].items[3].status = Some("running tests".to_string());
+            assert_eq!(dimmed_titles(&mut board, None), expected, "{divider:?}");
+            board.show_dividers = false;
+            assert_eq!(dimmed_titles(&mut board, None), "", "{divider:?}");
+        }
+    }
+
+    #[test]
+    fn tasks_under_the_divider_stay_dimmed_while_editing_above_it() {
+        let mut board = board_with_divider("abcd", Some(2), 0);
+        board.editing_item_index = Some(0);
+        let edit_rect = Rect::new(4, 4, 40, 2);
+        assert_eq!(dimmed_titles(&mut board, Some(edit_rect)), "cd");
     }
 
     #[test]
