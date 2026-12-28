@@ -67,6 +67,7 @@ mod ids;
 mod list;
 mod migrate;
 mod search;
+mod status;
 mod storage;
 
 use board::*;
@@ -133,6 +134,7 @@ Whenever you notice a new TODO, gap, bug, caveat, or any other actionable follow
 - `oppenheimer {board_name} print --open` - same, but only OPEN (not done) tasks. Add `--list=name` to also restrict to a single list. Each line also reports `claimed=<agent-id>` (or `claimed=-` if unclaimed).
 - `oppenheimer {board_name} claim <task_id_or_path> --id=<agent_id>` - marks a task as claimed by `<agent_id>` and prints its file path. `<task_id_or_path>` accepts either the bare id or a full path (e.g. what `add`/`print` return).
 - `oppenheimer {board_name} move <task_id_or_path> --list=name` - moves a task to the end of list `name` (case-insensitive) and prints its file path. Moving it to the list it's already in changes nothing. Fails, listing the board's lists, if there's no such list.
+- `oppenheimer {board_name} status <task_id_or_path> "short status"` - appends a status line to a task. The board shows the task's latest line under its title until it's closed. Lines are kept in `{board_name}/.status/`, which git ignores. Run from a git worktree, it posts to the same board in the main checkout.
 - `oppenheimer {board_name} close --id=<task_id_or_path>` - marks a task as done and prints its file path. `<task_id_or_path>` accepts either the bare id or a full path.
 - `oppenheimer {board_name} next [--list=name]` - prints the path of the first OPEN, unclaimed task in `--list` (or a list named "next"/"todo" if omitted), and nothing (non-zero exit) if there isn't one. Read-only.
 
@@ -186,6 +188,16 @@ Work and close the task (see below) inside that worktree, then commit there - th
 The branch itself stays; only the worktree checkout goes away. Report that branch `<task_id>_<short_name>` is ready for code review - don't merge, rebase onto, or push it yourself unless explicitly asked.
 
 Always use a worktree for this, even if you believe the change is small or safe enough to make directly on `master` - never assume that on your own. If you think working on `master` is warranted for a given task, stop and ask the user first instead of just doing it.
+
+## Posting status
+
+While you work on a claimed task, post a short status line whenever what you're doing changes: when you start, at each milestone, when tests fail or pass, and when you're blocked or waiting on the user. The user watches these on the board to follow your progress.
+
+    oppenheimer {board_name} status <task_id> "running tests, 3 failing"
+
+Run it from your worktree as usual. It posts to the same board in the main checkout, which is the one the user watches.
+
+Keep each line to a few words in the present tense, like "reading the parser", "fixing review findings" or "blocked: need API key". Post a new line rather than explaining; only the latest one is shown.
 
 ## Closing a task
 
@@ -436,7 +448,7 @@ fn centered_rect(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
     area
 }
 
-const USAGE: &str = "Usage: oppenheimer <board_name> [add \"title #tag1 #tag2\" [--template=name] [--list=name] | print [--list=name] [--open] | claim <task_id_or_path> --id=<agent_id> | move <task_id_or_path> --list=name | close --id=<task_id_or_path> | next [--list=name] | migrate <old_board.md> | install-skill | install-templates | install-commands]";
+const USAGE: &str = "Usage: oppenheimer <board_name> [add \"title #tag1 #tag2\" [--template=name] [--list=name] | print [--list=name] [--open] | claim <task_id_or_path> --id=<agent_id> | move <task_id_or_path> --list=name | status <task_id_or_path> \"what you're doing\" | close --id=<task_id_or_path> | next [--list=name] | migrate <old_board.md> | install-skill | install-templates | install-commands]";
 
 const IDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -570,6 +582,23 @@ fn main() {
                 std::process::exit(1);
             };
             match App::move_task(board_name.into(), &task_ref, &list) {
+                Ok(path) => println!("{}", path.display()),
+                Err(err) => {
+                    eprintln!("{err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("status") => {
+            let mut args = args;
+            let Some(task_ref) = args.next() else {
+                eprintln!(
+                    "Usage: oppenheimer <board_name> status <task_id_or_path> \"what you're doing\""
+                );
+                std::process::exit(1);
+            };
+            let line = args.collect::<Vec<_>>().join(" ");
+            match App::post_status(board_name.into(), &task_ref, &line) {
                 Ok(path) => println!("{}", path.display()),
                 Err(err) => {
                     eprintln!("{err}");
@@ -930,6 +959,25 @@ impl App {
         Ok(task_id)
     }
 
+    fn post_status(board_dir: PathBuf, task_ref: &str, line: &str) -> Result<PathBuf, String> {
+        let board_dir = status::main_checkout_board(&board_dir).unwrap_or(board_dir);
+        if !board_dir.exists() {
+            return Err(format!("Board '{}' does not exist.", board_dir.display()));
+        }
+        let task_id = task_id_from_ref(task_ref)?;
+        let app = App::new(board_dir, false);
+        if storage::find_item(&app.boards[0].lists, &task_id).is_none() {
+            return Err(format!("No task with id '{task_id}' found on this board."));
+        }
+
+        let status_dir = status::board_status_dir(&app.board_dir);
+        status::append(&status_dir, &task_id, line).map_err(|err| err.to_string())?;
+
+        let path = app.board_dir.join(format!("{task_id}.md"));
+        path.canonicalize()
+            .map_err(|err| format!("Status saved but failed to resolve the task path: {err}"))
+    }
+
     /// Returns `false` for a task that's in that list already.
     fn file_into_list(&mut self, task_id: &str, list_name: &str) -> Result<bool, String> {
         let to_list = self.root_list_index(list_name)?;
@@ -1053,6 +1101,8 @@ impl App {
     }
 
     fn run(&mut self, mut terminal: DefaultTerminal) -> std::io::Result<()> {
+        let dir = self.board_dir.clone();
+        self.refresh_statuses(0, &dir);
         let mut last_draw = Instant::now();
         let mut event_after_repeats = None;
         loop {
@@ -1337,6 +1387,7 @@ impl App {
         let index = self.active_board_index();
         let dir = self.active_board_dir();
         self.idle_sync_board(index, &dir);
+        self.refresh_statuses(index, &dir);
     }
 
     /// Keeps what others changed in the file while its title was being typed.

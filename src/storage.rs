@@ -113,6 +113,7 @@ fn load_task_file(path: &Path, id: &str) -> BoardItem {
         closed_at: front.closed_at,
         claimed: front.claimed,
         dirty: false,
+        status: None,
         read_at_mtime: None,
     }
 }
@@ -1306,6 +1307,22 @@ mod tests {
         app.save_board();
 
         assert!(dir.join("peer.tmp").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_save_leaves_the_status_dir_alone() {
+        let dir = temp_dir("save_keeps_status");
+        let (mut app, _, id_b) = app_with_todo_and_done(&dir);
+        let status_dir = crate::status::board_status_dir(&dir);
+        crate::status::append(&status_dir, &id_b, "running tests").unwrap();
+
+        app.boards[0].lists[0].items.remove(0);
+        app.save_board();
+
+        assert!(status_dir.join(format!("{id_b}.txt")).exists());
+        assert!(status_dir.join(".gitignore").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

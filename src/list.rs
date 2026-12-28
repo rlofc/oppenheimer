@@ -29,6 +29,8 @@ pub struct BoardItem {
     /// Has a change that isn't in the task file yet. A save writes only such
     /// tasks, so it never undoes changes made to the other files.
     pub dirty: bool,
+    /// The last status line an agent posted. The task file doesn't have it.
+    pub status: Option<String>,
     /// The task file's modification time when it was last read. `None` while
     /// that's too recent to tell a later edit apart.
     pub read_at_mtime: Option<SystemTime>,
@@ -48,6 +50,7 @@ impl BoardItem {
             closed_at: None,
             claimed: None,
             dirty: false,
+            status: None,
             read_at_mtime: None,
         }
     }
@@ -134,6 +137,9 @@ impl BoardItem {
             let line = if is_highlighted { line.bold() } else { line };
             text.push_line(line);
         }
+        if let Some(status) = self.visible_status() {
+            text.extend(status_rows(status, column_width, styles));
+        }
         text.extend([""]);
 
         if index > 0 && is_dimmable {
@@ -143,16 +149,23 @@ impl BoardItem {
         }
     }
 
+    pub fn visible_status(&self) -> Option<&str> {
+        self.status.as_deref().filter(|_| !self.done)
+    }
+
     pub fn row_count(&self, column_width: usize) -> usize {
         let (s, o) = textwrap::unfill(&self.text);
         let title_rows = textwrap::wrap(&s, wrapping_presets(o.width(column_width - 1))).len();
+        let status_rows = self
+            .visible_status()
+            .map_or(0, |status| wrap_status(status, column_width).len());
         let header_rows = 1;
         let blank_rows = 1;
-        header_rows + title_rows + blank_rows
+        header_rows + title_rows + status_rows + blank_rows
     }
 
     /// All that the header line can show, even what didn't fit on screen, so
-    /// that a search finds a task by id or claim too.
+    /// that a search finds a task by id, claim or status too.
     pub fn searchable_text(&self) -> String {
         let mut text = self.text.clone();
         if !self.id.is_empty() {
@@ -163,6 +176,10 @@ impl BoardItem {
         }
         if let Some(created_at) = self.created_at {
             text.push_str(&format!(" [{}]", created_at.format("%Y-%m-%d %H:%M")));
+        }
+        if let Some(status) = self.visible_status() {
+            text.push(' ');
+            text.push_str(status);
         }
         text
     }
@@ -247,6 +264,30 @@ impl BoardItem {
             styles,
         ))
     }
+}
+
+/// Lines the status up with the title text, which starts after the fringe.
+const STATUS_INDENT: &str = " ";
+
+fn wrap_status(status: &str, column_width: usize) -> Vec<std::borrow::Cow<'_, str>> {
+    let width = column_width
+        .saturating_sub(STATUS_INDENT.chars().count())
+        .max(1);
+    textwrap::wrap(status, textwrap::Options::new(width).break_words(true))
+}
+
+/// Stays bright on a dimmed trailing item, so a status is seen at a glance.
+fn status_rows(status: &str, column_width: usize, styles: &config::Styles) -> Vec<Line<'static>> {
+    let bright = |part: String| part.fg(Color::LightCyan).bg(styles.item.bg).not_dim();
+    wrap_status(status, column_width)
+        .into_iter()
+        .map(|text| {
+            Line::from(vec![
+                bright(STATUS_INDENT.to_string()),
+                bright(text.into_owned()),
+            ])
+        })
+        .collect()
 }
 
 #[derive(Default, Clone)]
@@ -435,5 +476,72 @@ mod tests {
         }
 
         assert_eq!(board_list.items[1].text, "Updated Item");
+    }
+
+    fn row_texts(item: &BoardItem, column_width: usize) -> Vec<String> {
+        item.styled_text(0, 1, column_width, false, false, &config::Styles::default())
+            .lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn an_open_task_shows_its_status_under_the_title() {
+        let mut item = BoardItem::new("Fix login");
+        item.status = Some("running tests".to_string());
+
+        let rows = row_texts(&item, 30);
+
+        assert_eq!(rows[1..], ["▍Fix login", " running tests", ""]);
+        assert_eq!(item.row_count(30), rows.len());
+    }
+
+    #[test]
+    fn a_done_task_hides_its_status() {
+        let mut item = BoardItem::new("Fix login");
+        item.status = Some("running tests".to_string());
+        item.done = true;
+
+        let rows = row_texts(&item, 30);
+
+        assert_eq!(rows[1..], ["▍Fix login", ""]);
+        assert_eq!(item.row_count(30), rows.len());
+    }
+
+    #[test]
+    fn a_long_status_wraps_onto_more_rows() {
+        let mut item = BoardItem::new("Fix login");
+        item.status = Some("running the whole integration suite".to_string());
+
+        let rows = row_texts(&item, 20);
+
+        assert_eq!(
+            rows[2..rows.len() - 1],
+            [" running the whole", " integration suite"]
+        );
+        assert_eq!(item.row_count(20), rows.len());
+    }
+
+    #[test]
+    fn search_matches_the_shown_status() {
+        let mut item = BoardItem::new("Fix login");
+        item.status = Some("blocked: need API key".to_string());
+        assert!(item.searchable_text().contains("blocked"));
+
+        item.done = true;
+        assert!(!item.searchable_text().contains("blocked"));
+    }
+
+    #[test]
+    fn a_status_stays_bright_on_a_dimmed_item() {
+        let mut item = BoardItem::new("Fix login");
+        item.status = Some("running tests".to_string());
+
+        let text = item.styled_text(1, 1, 30, true, false, &config::Styles::default());
+        let status_span = &text.lines[2].spans[1];
+
+        assert_eq!(status_span.style.fg, Some(Color::LightCyan));
+        assert!(status_span.style.sub_modifier.contains(Modifier::DIM));
     }
 }
