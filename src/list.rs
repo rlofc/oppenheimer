@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 
@@ -28,6 +29,9 @@ pub struct BoardItem {
     /// Has a change that isn't in the task file yet. A save writes only such
     /// tasks, so it never undoes changes made to the other files.
     pub dirty: bool,
+    /// The task file's modification time when it was last read. `None` while
+    /// that's too recent to tell a later edit apart.
+    pub read_at_mtime: Option<SystemTime>,
 }
 
 impl BoardItem {
@@ -44,6 +48,7 @@ impl BoardItem {
             closed_at: None,
             claimed: None,
             dirty: false,
+            read_at_mtime: None,
         }
     }
     pub fn touch(&mut self) {
@@ -138,6 +143,14 @@ impl BoardItem {
         }
     }
 
+    pub fn row_count(&self, column_width: usize) -> usize {
+        let (s, o) = textwrap::unfill(&self.text);
+        let title_rows = textwrap::wrap(&s, wrapping_presets(o.width(column_width - 1))).len();
+        let header_rows = 1;
+        let blank_rows = 1;
+        header_rows + title_rows + blank_rows
+    }
+
     /// All that the header line can show, even what didn't fit on screen, so
     /// that a search finds a task by id or claim too.
     pub fn searchable_text(&self) -> String {
@@ -152,6 +165,12 @@ impl BoardItem {
             text.push_str(&format!(" [{}]", created_at.format("%Y-%m-%d %H:%M")));
         }
         text
+    }
+
+    pub fn matches(&self, lowercase_term: &str) -> bool {
+        self.searchable_text()
+            .to_lowercase()
+            .contains(lowercase_term)
     }
 
     /// A part shows only if it fits whole. One that doesn't fit doesn't stop a

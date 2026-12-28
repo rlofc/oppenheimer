@@ -55,7 +55,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     process::Command as ProcessCommand,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod ansi;
@@ -76,7 +76,7 @@ use list::*;
 
 use ratatui::{
     DefaultTerminal, Frame,
-    crossterm::event::{self, Event, KeyCode},
+    crossterm::event::{self, Event, KeyCode, KeyEvent},
     layout::{Constraint, Flex, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
@@ -440,6 +440,9 @@ const USAGE: &str = "Usage: oppenheimer <board_name> [add \"title #tag1 #tag2\" 
 
 const IDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Longest the board goes without a redraw while key presses are queued.
+const MAX_FRAME_GAP: Duration = Duration::from_millis(33);
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(board_name) = args.next() else {
@@ -654,6 +657,47 @@ fn main() {
             ratatui::restore();
         }
     }
+}
+
+/// Each of these saves the board, so a held key can queue repeats faster than
+/// they're carried out.
+fn is_board_move(key: KeyEvent) -> bool {
+    match key.modifiers {
+        KeyModifiers::CONTROL => matches!(
+            key.code,
+            KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Char('h' | 'j' | 'k' | 'l')
+        ),
+        KeyModifiers::SHIFT => matches!(
+            key.code,
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('H' | 'L')
+        ),
+        _ => false,
+    }
+}
+
+fn next_queued_event() -> std::io::Result<Option<Event>> {
+    if event::poll(Duration::ZERO)? {
+        event::read().map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Returns the first event that isn't a repeat of `key`.
+fn drop_repeats(
+    key: KeyEvent,
+    mut next_queued: impl FnMut() -> std::io::Result<Option<Event>>,
+) -> std::io::Result<Option<Event>> {
+    while let Some(queued) = next_queued()? {
+        if queued != Event::Key(key) {
+            return Ok(Some(queued));
+        }
+    }
+    Ok(None)
 }
 
 fn crossterm_to_input(key: ratatui::crossterm::event::KeyEvent) -> Input {
@@ -1009,13 +1053,27 @@ impl App {
     }
 
     fn run(&mut self, mut terminal: DefaultTerminal) -> std::io::Result<()> {
+        let mut last_draw = Instant::now();
+        let mut event_after_repeats = None;
         loop {
-            terminal.draw(|frame| self.draw(frame))?;
-            if !event::poll(IDLE_REFRESH_INTERVAL)? {
-                self.idle_refresh();
-                continue;
+            // Other modes draw after every key: the viewer's scroll limits
+            // come from its last draw.
+            let catching_up_on_keys = self.input_mode == InputMode::Normal
+                && last_draw.elapsed() < MAX_FRAME_GAP
+                && (event_after_repeats.is_some() || event::poll(Duration::ZERO)?);
+            if !catching_up_on_keys {
+                terminal.draw(|frame| self.draw(frame))?;
+                last_draw = Instant::now();
             }
-            if let Event::Key(key) = event::read()? {
+            let next_event = match event_after_repeats.take() {
+                Some(event) => event,
+                None if event::poll(IDLE_REFRESH_INTERVAL)? => event::read()?,
+                None => {
+                    self.idle_refresh();
+                    continue;
+                }
+            };
+            if let Event::Key(key) = next_event {
                 match self.input_mode {
                     InputMode::Normal => {
                         if key.modifiers == KeyModifiers::SHIFT {
@@ -1189,6 +1247,9 @@ impl App {
                     InputMode::Help => {
                         self.input_mode = InputMode::Normal;
                     }
+                }
+                if self.input_mode == InputMode::Normal && is_board_move(key) {
+                    event_after_repeats = drop_repeats(key, next_queued_event)?;
                 }
             }
         }
@@ -1884,6 +1945,7 @@ impl App {
     fn search(&mut self) {
         self.search.clear();
         self.active_board_mut().highlight.clear();
+        self.view = self.search.reflect(self.active_board());
         self.input_mode = InputMode::Search;
     }
 
@@ -2052,6 +2114,88 @@ mod tests {
 
         assert_eq!(err, "No list named 'Doing' found. Lists: Inbox, TODO.");
         assert_eq!(app.boards[0].lists[1].items.len(), 1);
+    }
+
+    fn key_event(code: KeyCode, modifiers: KeyModifiers) -> Event {
+        Event::Key(KeyEvent::new(code, modifiers))
+    }
+
+    #[test]
+    fn drop_repeats_stops_at_the_first_other_key() {
+        let held = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+        let undo = key_event(KeyCode::Char('u'), KeyModifiers::NONE);
+        let mut queue = VecDeque::from([
+            Event::Key(held),
+            Event::Key(held),
+            undo.clone(),
+            Event::Key(held),
+        ]);
+
+        let next = drop_repeats(held, || Ok(queue.pop_front())).unwrap();
+
+        assert_eq!(next, Some(undo));
+        assert_eq!(queue, [Event::Key(held)]);
+    }
+
+    #[test]
+    fn drop_repeats_empties_a_queue_of_only_repeats() {
+        let held = KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL);
+        let mut queue = VecDeque::from([Event::Key(held), Event::Key(held)]);
+
+        let next = drop_repeats(held, || Ok(queue.pop_front())).unwrap();
+
+        assert_eq!(next, None);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn only_task_and_list_moves_drop_their_repeats() {
+        let is_move = |code, modifiers| is_board_move(KeyEvent::new(code, modifiers));
+
+        assert!(is_move(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(is_move(KeyCode::Right, KeyModifiers::CONTROL));
+        assert!(is_move(KeyCode::Char('L'), KeyModifiers::SHIFT));
+        assert!(!is_move(KeyCode::Char('k'), KeyModifiers::NONE));
+        assert!(!is_move(KeyCode::Down, KeyModifiers::NONE));
+        assert!(!is_move(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(!is_move(KeyCode::Char('N'), KeyModifiers::SHIFT));
+    }
+
+    #[test]
+    fn a_search_hit_on_an_id_selects_that_task() {
+        let dir = temp_dir("search_id");
+        let (mut app, _) = board_with_inbox_and_todo(&dir);
+        let todo = &mut app.boards[0].lists[1].items;
+        todo.push(BoardItem::new("Task D"));
+        todo[0].id = "marbek42".to_string();
+        todo[1].text = "Ask marbek42 about it".to_string();
+
+        app.search();
+        app.boards[0].filter = "marbek42".to_string();
+        for letter in "marbek42".chars() {
+            app.search.input(KeyEvent::from(KeyCode::Char(letter)));
+        }
+        let view = app.search.reflect(&app.boards[0]);
+        view.update_view_selection(&mut app.boards[0]);
+        view.select_item_from_view(&mut app.boards[0]);
+
+        let selected = app.boards[0].current_list().unwrap().current_item();
+        assert_eq!(selected.unwrap().text, "Task C");
+    }
+
+    #[test]
+    fn arrows_work_before_anything_is_typed_in_a_search() {
+        let dir = temp_dir("search_arrows");
+        let (mut app, _) = board_with_inbox_and_todo(&dir);
+        app.boards[0].current_list = Some(0);
+        app.boards[0].lists[0].set_selection_index(0);
+        app.boards[0].lists[0].set_selection();
+
+        app.search();
+        let view = app.view.clone();
+        view.navigate_actual_board(&mut app.boards[0], &KeyEvent::from(KeyCode::Down));
+
+        assert_eq!(app.boards[0].get_current_selection_index(), 1);
     }
 
     #[test]

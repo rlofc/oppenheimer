@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 use serde_derive::{Deserialize, Serialize};
@@ -112,6 +113,7 @@ fn load_task_file(path: &Path, id: &str) -> BoardItem {
         closed_at: front.closed_at,
         claimed: front.claimed,
         dirty: false,
+        read_at_mtime: None,
     }
 }
 
@@ -169,6 +171,19 @@ pub(crate) fn refresh_item_content_from_disk(dir: &Path, item: &mut BoardItem) {
         return;
     };
     apply_refreshed_content(item, fresh);
+}
+
+/// How long after a change a file's modification time is trusted. Two quick
+/// writes can share one, so a file changed more recently is read again.
+const MTIME_SETTLES_AFTER: Duration = Duration::from_secs(2);
+
+fn is_settled(mtime: &SystemTime) -> bool {
+    mtime.elapsed().is_ok_and(|age| age > MTIME_SETTLES_AFTER)
+}
+
+fn task_file_mtime(dir: &Path, item: &BoardItem) -> Option<SystemTime> {
+    let path = dir.join(format!("{}.md", item.id));
+    fs::metadata(path).and_then(|file| file.modified()).ok()
 }
 
 fn load_fresh_for_refresh(dir: &Path, item: &BoardItem) -> Option<BoardItem> {
@@ -577,7 +592,12 @@ impl App {
                 if item.dirty {
                     continue;
                 }
+                let mtime = task_file_mtime(dir, item);
+                if mtime.is_some() && mtime == item.read_at_mtime {
+                    continue;
+                }
                 refresh_item_from_disk(dir, item);
+                item.read_at_mtime = mtime.filter(is_settled);
             }
         }
     }
@@ -1158,6 +1178,41 @@ mod tests {
 
     fn texts(list: &BoardList) -> Vec<&str> {
         list.items.iter().map(|item| item.text.as_str()).collect()
+    }
+
+    fn edit_file(path: &Path, title: &str, mtime: SystemTime) {
+        fs::write(path, format!("+++\ndone = false\n+++\n# {title}\n")).unwrap();
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(mtime).unwrap();
+    }
+
+    #[test]
+    fn idle_sync_reads_a_task_file_again_only_once_it_changes() {
+        let dir = temp_dir("idle_mtime");
+        let mut app = setup_test_app(dir.clone());
+        app.boards[0].lists.push(BoardList {
+            name: "To Do".to_string(),
+            items: vec![BoardItem::new("Task")],
+            ..Default::default()
+        });
+        app.save_board();
+        let path = dir.join(format!("{}.md", app.boards[0].lists[0].items[0].id));
+        let mut title_after = |title: &str, mtime: SystemTime| {
+            edit_file(&path, title, mtime);
+            app.idle_sync_board(0, &dir);
+            app.boards[0].lists[0].items[0].text.clone()
+        };
+        let now = SystemTime::now();
+        let an_hour_ago = now - Duration::from_secs(3600);
+        let two_hours_ago = now - Duration::from_secs(7200);
+
+        assert_eq!(title_after("First", an_hour_ago), "First");
+        assert_eq!(title_after("Same time, so skipped", an_hour_ago), "First");
+        assert_eq!(title_after("Older", two_hours_ago), "Older");
+        assert_eq!(title_after("Just now", now), "Just now");
+        assert_eq!(title_after("Just now too", now), "Just now too");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

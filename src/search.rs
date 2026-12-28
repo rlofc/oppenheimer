@@ -168,11 +168,12 @@ impl SearchController {
     pub fn reflect(&self, board: &Board) -> FilteredBoardView {
         let mut board_view: Vec<Vec<(usize, usize)>> = Vec::new();
         let search_text = self.textarea.lines().first().cloned().unwrap_or_default();
+        let search_text = search_text.to_lowercase();
         for l in board.lists.iter() {
             let mut list_view: Vec<(usize, usize)> = Vec::new();
             let mut partial_index: usize = 0;
             for (index, i) in l.items.iter().enumerate() {
-                if i.text.to_lowercase().contains(&search_text.to_lowercase()) {
+                if i.matches(&search_text) {
                     list_view.push((partial_index, index));
                     partial_index += 1;
                 }
