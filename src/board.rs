@@ -23,6 +23,12 @@ struct MarkRun {
     end: usize,
 }
 
+#[derive(Clone, Copy)]
+enum Direction {
+    Up,
+    Down,
+}
+
 #[derive(Clone, Default)]
 pub struct Board {
     pub lists: Vec<BoardList>,
@@ -34,6 +40,9 @@ pub struct Board {
     pub column_title_areas: Vec<Rect>,
     pub column_item_areas: Vec<Rect>,
     pub editing_item_index: Option<usize>,
+    pub show_dividers: bool,
+    /// `show_dividers` as last read from or written to board.toml.
+    pub synced_show_dividers: bool,
     mark_run: Option<MarkRun>,
 }
 
@@ -325,6 +334,49 @@ impl Board {
         first_visible_index..last_visible_index
     }
 
+    /// `None` while dividers are hidden.
+    fn shown_above_divider(&self, list: usize, shown: &[usize]) -> Option<usize> {
+        let list = &self.lists[list];
+        self.show_dividers
+            .then(|| shown.partition_point(|index| list.is_above_divider(*index)))
+    }
+
+    /// The row for the divider: the empty one that ends the task above it, or
+    /// the one under the list's title.
+    fn divider_row(
+        &self,
+        list: usize,
+        shown: &[usize],
+        on_screen: &Range<usize>,
+        items: &[ListItem],
+        area: Rect,
+    ) -> Option<u16> {
+        let Some(last_above) = self.shown_above_divider(list, shown)?.checked_sub(1) else {
+            return area.y.checked_sub(1).filter(|_| on_screen.start == 0);
+        };
+        let edited = self
+            .editing_item_index
+            .filter(|_| self.current_list == Some(list));
+        let is_drawn_here = edited.is_none_or(|edited| last_above < edited);
+        if !is_drawn_here || !on_screen.contains(&last_above) {
+            return None;
+        }
+        let rows_above: usize = items[on_screen.start..=last_above]
+            .iter()
+            .map(ListItem::height)
+            .sum();
+        Some(area.y + rows_above as u16 - 1).filter(|row| *row < area.bottom())
+    }
+
+    fn draw_divider(&self, frame: &mut Frame, area: Rect, row: u16) {
+        let style = Style::default().fg(self.config.styles.divider).not_dim();
+        for column in area.left()..area.right() {
+            if let Some(cell) = frame.buffer_mut().cell_mut((column, row)) {
+                cell.set_symbol("─").set_style(style);
+            }
+        }
+    }
+
     pub fn get_selection_bookmark(&self) -> SelectionBookmark {
         let list = self.current_list;
         let item = list.and_then(|l| self.lists[l].selected_item_index);
@@ -418,24 +470,29 @@ impl Board {
     }
 
     pub fn prioritize_selected_item(&self) -> Option<Box<dyn Command>> {
-        self.move_within_list(|block| block.start.saturating_sub(1))
+        self.move_within_list(Direction::Up, |_, is_at_divider| {
+            usize::from(!is_at_divider)
+        })
     }
 
     pub fn deprioritize_selected_item(&self) -> Option<Box<dyn Command>> {
-        self.move_within_list(|block| block.start + 1)
+        self.move_within_list(Direction::Down, |_, is_at_divider| {
+            usize::from(!is_at_divider)
+        })
     }
 
     pub fn prioritize_selected_item_by_a_page(&self) -> Option<Box<dyn Command>> {
         let items = &self.current_list()?.items;
-        self.move_within_list(|block| {
-            let page = self.tasks_in_a_page(items[..block.start].iter().rev());
-            block.start.saturating_sub(page)
+        self.move_within_list(Direction::Up, |block, _| {
+            self.tasks_in_a_page(items[..block.start].iter().rev())
         })
     }
 
     pub fn deprioritize_selected_item_by_a_page(&self) -> Option<Box<dyn Command>> {
         let items = &self.current_list()?.items;
-        self.move_within_list(|block| block.start + self.tasks_in_a_page(items[block.end..].iter()))
+        self.move_within_list(Direction::Down, |block, _| {
+            self.tasks_in_a_page(items[block.end..].iter())
+        })
     }
 
     /// The marked tasks in list order, or the selected one when none is marked.
@@ -449,11 +506,12 @@ impl Board {
         }
     }
 
-    /// Moves the tasks as one block to the start `new_start` picks. With gaps
-    /// between them, they gather around the cursor instead.
+    /// Moves the tasks as one block, past the `distance(block, is_at_divider)`
+    /// tasks next to it. With gaps or a shown divider between them, they gather.
     fn move_within_list(
         &self,
-        new_start: impl FnOnce(Range<usize>) -> usize,
+        direction: Direction,
+        distance: impl FnOnce(Range<usize>, bool) -> usize,
     ) -> Option<Box<dyn Command>> {
         let list_index = self.current_list?;
         let list = &self.lists[list_index];
@@ -462,26 +520,76 @@ impl Board {
         let cursor = list.selected_item_index.unwrap_or(block.start);
         let tasks_above_cursor = tasks.partition_point(|task| *task < cursor);
 
+        let shown_divider = list.divider.filter(|_| self.show_dividers);
+        let is_split_by_divider =
+            shown_divider.is_some_and(|divider| block.start < divider && divider < block.end);
         let has_gaps = tasks[tasks.len() - 1] >= block.end;
-        let to_index = if has_gaps {
-            cursor - tasks_above_cursor
+        let (to_index, lands_above_divider) = if has_gaps || is_split_by_divider {
+            let to_index = cursor - tasks_above_cursor;
+            (to_index, list.is_above_divider(cursor))
         } else {
-            let last_start = list.items.len() - tasks.len();
-            let to_index = new_start(block.clone()).min(last_start);
-            if to_index == block.start {
+            let (block_edge, tasks_ahead) = match direction {
+                Direction::Up => (block.start, block.start),
+                Direction::Down => (block.end, list.items.len() - block.end),
+            };
+            let is_at_divider = shown_divider == Some(block_edge);
+            let tasks_to_pass = distance(block.clone(), is_at_divider).min(tasks_ahead);
+            if tasks_to_pass == 0 && !is_at_divider {
                 return None;
             }
-            to_index
+            match direction {
+                Direction::Up => (
+                    block.start - tasks_to_pass,
+                    is_at_divider || list.is_above_divider(block.start),
+                ),
+                Direction::Down => (
+                    block.start + tasks_to_pass,
+                    !is_at_divider && list.is_above_divider(block.start),
+                ),
+            }
         };
 
+        let only_moves_divider = !has_gaps && to_index == block.start;
+        if only_moves_divider {
+            let divider = if lands_above_divider {
+                block.end
+            } else {
+                block.start
+            };
+            return Some(self.place_divider_at(list_index, Some(divider)));
+        }
         Some(Box::new(MoveTasksCommand {
             from_list: list_index,
             to_list: list_index,
             to_index,
+            tasks_above_divider: tasks_above_divider(list, &tasks),
+            lands_above_divider,
             cursor_in_block: tasks_above_cursor.min(tasks.len() - 1),
             from_indices: tasks,
             bookmark: self.get_selection_bookmark(),
         }))
+    }
+
+    /// Placing it where it already shows puts it back at the end of the list.
+    pub fn place_divider(&self) -> Option<Box<dyn Command>> {
+        let list_index = self.current_list?;
+        let list = &self.lists[list_index];
+        let under_selected = Some(list.selected_item_index? + 1);
+        let is_there = list.divider == under_selected;
+        if is_there && !self.show_dividers {
+            return None;
+        }
+        let divider = if is_there { None } else { under_selected };
+        Some(self.place_divider_at(list_index, divider))
+    }
+
+    fn place_divider_at(&self, list: usize, divider: Option<usize>) -> Box<dyn Command> {
+        Box::new(PlaceDividerCommand {
+            list,
+            old: self.lists[list].divider,
+            new: divider,
+            bookmark: self.get_selection_bookmark(),
+        })
     }
 
     pub fn move_to_prev_list(&mut self, to_index: usize) -> Option<Box<dyn Command>> {
@@ -500,8 +608,11 @@ impl Board {
         // With marks left in the target list, the next move would take those
         // tasks instead of the ones that just landed.
         self.clear_marks_outside_current_list();
+        let list = self.current_list()?;
         Some(Box::new(MoveTasksCommand {
             from_list: self.current_list?,
+            tasks_above_divider: tasks_above_divider(list, &from_indices),
+            lands_above_divider: list.is_above_divider(from_indices[0]),
             from_indices,
             to_list,
             to_index,
@@ -533,6 +644,10 @@ impl Board {
 
         self.clear_marks();
         Some(Box::new(CollectDoneItemsCommand {
+            above_divider: moves
+                .iter()
+                .map(|(list, index)| self.lists[*list].is_above_divider(*index))
+                .collect(),
             moves,
             to_list: last_list,
             bookmark: self.get_selection_bookmark(),
@@ -548,12 +663,16 @@ impl Board {
                 } else {
                     0
                 };
+                let above_divider = list
+                    .selected_item_index
+                    .is_none_or(|index| list.is_above_divider(index));
                 list.selected_item_index = Some(pos);
-                list.items.insert(pos, BoardItem::new(""));
+                list.insert_item(pos, BoardItem::new(""), above_divider);
                 list.state.borrow_mut().select_next();
                 Box::new(AddItemCommand {
                     list: current_list,
                     item: pos,
+                    above_divider,
                     value: BoardItem::new(""),
                     bookmark: self.get_selection_bookmark(),
                 }) as Box<dyn StagedCommand>
@@ -566,12 +685,14 @@ impl Board {
             .map(|current_list| {
                 let list = &mut self.lists[current_list];
                 let pos = list.selected_item_index.unwrap_or(0);
+                let above_divider = list.is_above_divider(pos);
                 list.selected_item_index = Some(pos);
-                list.items.insert(pos, BoardItem::new(""));
+                list.insert_item(pos, BoardItem::new(""), above_divider);
                 list.state.borrow_mut().select(Some(pos));
                 Box::new(AddItemCommand {
                     list: current_list,
                     item: pos,
+                    above_divider,
                     value: BoardItem::new(""),
                     bookmark: self.get_selection_bookmark(),
                 }) as Box<dyn StagedCommand>
@@ -586,6 +707,7 @@ impl Board {
                     Box::new(DeleteItemCommand {
                         list: current_list,
                         item: pos,
+                        above_divider: self.lists[current_list].is_above_divider(pos),
                         value: BoardItem::new(""),
                         bookmark: self.get_selection_bookmark(),
                     }) as Box<dyn Command>
@@ -601,6 +723,7 @@ impl Board {
                     Box::new(CutItemCommand {
                         list: current_list,
                         item: pos,
+                        above_divider: self.lists[current_list].is_above_divider(pos),
                         value: BoardItem::new(""),
                         bookmark: self.get_selection_bookmark(),
                         last_clipboard: None,
@@ -634,11 +757,15 @@ impl Board {
                 } else {
                     0
                 };
+                let above_divider = list
+                    .selected_item_index
+                    .is_none_or(|index| list.is_above_divider(index));
                 list.selected_item_index = Some(pos);
                 list.state.borrow_mut().select_next();
                 Box::new(PasteItemCommand {
                     list: current_list,
                     item: pos,
+                    above_divider,
                     bookmark: self.get_selection_bookmark(),
                 }) as Box<dyn Command>
             })
@@ -821,6 +948,14 @@ impl Board {
 
         let mut cursor_y = textarea_rect.y + textarea_rect.height;
 
+        let above_divider = self.shown_above_divider(list_idx, &shown);
+        let draw_divider_after = |index: usize, frame: &mut Frame, next_row: u16| {
+            if above_divider == Some(index + 1) && next_row <= item_area.bottom() {
+                self.draw_divider(frame, item_area, next_row - 1);
+            }
+        };
+        draw_divider_after(selected, frame, cursor_y);
+
         for j in (selected + 1)..list.items.len() {
             if j < first_item_index {
                 continue;
@@ -845,6 +980,7 @@ impl Board {
                 frame.render_widget(paragraph, rect);
                 cursor_y += 1;
             }
+            draw_divider_after(j, frame, cursor_y);
         }
     }
 
@@ -917,6 +1053,7 @@ impl Board {
             let on_screen =
                 self.visible_item_bounds(i, &shown, list.width as usize, area.height as usize);
             let items = self.render_items(i, &shown, on_screen.clone());
+            let divider_row = self.divider_row(i, &shown, &on_screen, &items, area);
             let mut state = list.state.borrow_mut();
             if !area.is_empty() {
                 // Scrolled here, since ratatui can't measure the empty items.
@@ -930,6 +1067,9 @@ impl Board {
                 &self.config.styles,
                 self.current_list == Some(i),
             );
+            if let Some(row) = divider_row {
+                self.draw_divider(frame, area, row);
+            }
         }
 
         *self
@@ -970,6 +1110,11 @@ pub fn progress_color(undone: usize, total: usize, styles: &Styles) -> Color {
 fn item_number_width(shown: &[usize], on_screen: &Range<usize>) -> usize {
     let last_number = shown[..on_screen.end].last().map_or(1, |index| index + 1);
     last_number.to_string().len()
+}
+
+/// `tasks` has to be in list order.
+fn tasks_above_divider(list: &BoardList, tasks: &[usize]) -> usize {
+    tasks.partition_point(|task| list.is_above_divider(*task))
 }
 
 pub fn render_list(
@@ -1830,6 +1975,284 @@ mod tests {
             .filter(|index| items[*index].height() > 0)
             .collect();
         assert_eq!(styled, [7, 8, 9]);
+    }
+
+    fn board_with_divider(titles: &str, divider: Option<usize>, cursor: usize) -> Board {
+        let items = titles
+            .chars()
+            .map(|title| BoardItem::new(&title.to_string()));
+        let mut list = list_of(items.collect());
+        list.divider = divider;
+        list.set_selection_index(cursor);
+        list.set_selection();
+        Board {
+            lists: vec![
+                list,
+                list_of(vec![BoardItem::new("x"), BoardItem::new("y")]),
+            ],
+            current_list: Some(0),
+            show_dividers: true,
+            ..Default::default()
+        }
+    }
+
+    /// The list's titles in one string, with a `|` for a placed divider.
+    fn rows(list: &BoardList) -> String {
+        let mut rows: Vec<&str> = list.items.iter().map(|item| item.text.as_str()).collect();
+        if let Some(divider) = list.divider {
+            rows.insert(divider, "|");
+        }
+        rows.concat()
+    }
+
+    fn apply_checking_undo(board: &mut Board, cmd: Option<Box<dyn Command>>) {
+        let Some(mut cmd) = cmd else {
+            return;
+        };
+        let all_rows = |board: &Board| board.lists.iter().map(rows).collect::<Vec<_>>();
+        let before = all_rows(board);
+        let clipboard = || "p".to_string();
+        cmd.apply(&mut Context::from_board(board).with_clipboard(clipboard()));
+        let after = all_rows(board);
+        cmd.revert(&mut Context::from_board(board).with_clipboard(clipboard()));
+        assert_eq!(all_rows(board), before);
+        cmd.apply(&mut Context::from_board(board).with_clipboard(clipboard()));
+        assert_eq!(all_rows(board), after);
+    }
+
+    /// Moves the marked rows of a list whose divider is an ordinary row.
+    fn move_rows(rows: &str, is_marked: impl Fn(char) -> bool, cursor: char, down: bool) -> String {
+        let is_moving = |row: &char| is_marked(*row);
+        let block: String = rows.chars().filter(is_moving).collect();
+        let others = |text: &str| -> String { text.chars().filter(|r| !is_moving(r)).collect() };
+        let split_at = if let Some(start) = rows.find(&block) {
+            let last_start = rows.len() - block.len();
+            if down {
+                (start + 1).min(last_start)
+            } else {
+                start.saturating_sub(1)
+            }
+        } else {
+            others(&rows[..rows.find(cursor).unwrap()]).len()
+        };
+        let others = others(rows);
+        format!("{}{block}{}", &others[..split_at], &others[split_at..])
+    }
+
+    #[test]
+    fn a_shown_divider_moves_past_tasks_like_a_row() {
+        let titles = "abcde";
+        let placed = (0..=titles.len()).map(Some);
+        for divider in placed.chain([None]) {
+            for cursor in 0..titles.len() {
+                for marks in 0..1usize << titles.len() {
+                    for down in [false, true] {
+                        let mut board = board_with_divider(titles, divider, cursor);
+                        for (index, item) in board.lists[0].items.iter_mut().enumerate() {
+                            item.marked = marks >> index & 1 == 1;
+                        }
+                        let moving: String = match marks {
+                            0 => titles[cursor..=cursor].to_string(),
+                            _ => (0..titles.len())
+                                .filter(|index| marks >> index & 1 == 1)
+                                .map(|index| &titles[index..=index])
+                                .collect(),
+                        };
+                        let before = rows(&board.lists[0]);
+                        let cursor_title = titles.as_bytes()[cursor] as char;
+                        let expected =
+                            move_rows(&before, |row| moving.contains(row), cursor_title, down);
+
+                        let cmd = if down {
+                            board.deprioritize_selected_item()
+                        } else {
+                            board.prioritize_selected_item()
+                        };
+                        apply_checking_undo(&mut board, cmd);
+
+                        let after = rows(&board.lists[0]);
+                        assert_eq!(after, expected, "{moving} from {before}, down: {down}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_hidden_divider_takes_no_step_to_cross() {
+        let mut board = board_with_divider("abcd", Some(2), 1);
+        board.show_dividers = false;
+        let cmd = board.deprioritize_selected_item();
+        apply_checking_undo(&mut board, cmd);
+        assert_eq!(rows(&board.lists[0]), "a|cbd");
+        let cmd = board.prioritize_selected_item();
+        apply_checking_undo(&mut board, cmd);
+        assert_eq!(rows(&board.lists[0]), "a|bcd");
+    }
+
+    #[test]
+    fn moves_never_cross_a_divider_that_was_not_placed() {
+        let board = board_with_divider("abc", None, 2);
+        assert!(board.deprioritize_selected_item().is_none());
+        assert!(board.deprioritize_selected_item_by_a_page().is_none());
+        assert_eq!(rows(&board.lists[0]), "abc");
+    }
+
+    #[test]
+    fn a_page_move_crosses_the_divider_even_with_no_task_beyond_it() {
+        let mut board = board_with_divider("abc", Some(3), 2);
+        let cmd = board.deprioritize_selected_item_by_a_page();
+        apply_checking_undo(&mut board, cmd);
+        assert_eq!(rows(&board.lists[0]), "ab|c");
+    }
+
+    #[test]
+    fn a_page_move_passes_the_divider_and_the_tasks_beyond_it() {
+        for (titles, expected) in [("abc", "a|cb"), ("abcd", "a|cdb")] {
+            let mut board = board_with_divider(titles, Some(2), 1);
+            board.column_item_areas = vec![Rect::default(), Rect::new(0, 0, 40, 30)];
+            let cmd = board.deprioritize_selected_item_by_a_page();
+            apply_checking_undo(&mut board, cmd);
+            assert_eq!(rows(&board.lists[0]), expected);
+        }
+        let mut board = board_with_divider("abc", Some(1), 1);
+        board.column_item_areas = vec![Rect::default(), Rect::new(0, 0, 40, 30)];
+        let cmd = board.prioritize_selected_item_by_a_page();
+        apply_checking_undo(&mut board, cmd);
+        assert_eq!(rows(&board.lists[0]), "ba|c");
+    }
+
+    #[test]
+    fn a_placed_divider_keeps_its_spot_when_tasks_come_and_go() {
+        type Action = fn(&mut Board) -> Option<Box<dyn Command>>;
+        let cases: [(&str, Action, usize, &str, &str); 9] = [
+            ("delete above", Board::delete_selected_item, 1, "a|cd", "xy"),
+            ("delete below", Board::delete_selected_item, 2, "ab|d", "xy"),
+            ("cut above", Board::cut_selected_item, 0, "b|cd", "xy"),
+            ("paste above", Board::paste_item, 1, "abp|cd", "xy"),
+            ("paste below", Board::paste_item, 2, "ab|cpd", "xy"),
+            (
+                "to next list",
+                |b| b.move_to_next_list(1),
+                1,
+                "a|cd",
+                "xb|y",
+            ),
+            ("to its top", |b| b.move_to_next_list(0), 1, "a|cd", "bx|y"),
+            ("from below", |b| b.move_to_next_list(1), 2, "ab|d", "x|cy"),
+            ("sweep", Board::collect_done_items, 0, "a|d", "cbx|y"),
+        ];
+        for (name, action, cursor, expected, expected_next) in cases {
+            let mut board = board_with_divider("abcd", Some(2), cursor);
+            board.lists[1].divider = Some(1);
+            if name == "sweep" {
+                board.lists[0].items[1].done = true;
+                board.lists[0].items[2].done = true;
+            }
+            if !name.starts_with("to ") && !name.starts_with("from") && name != "sweep" {
+                board.lists[1].divider = None;
+            }
+            let cmd = action(&mut board);
+            apply_checking_undo(&mut board, cmd);
+            assert_eq!(rows(&board.lists[0]), expected, "{name}");
+            assert_eq!(rows(&board.lists[1]), expected_next, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_new_task_goes_on_the_selected_task_s_side_of_the_divider() {
+        let insert_after = Board::insert_item_to_current_list;
+        let insert_before = Board::insert_item_before_current_selection;
+        for (insert, cursor, divider_after) in [
+            (insert_after as fn(&mut Board) -> _, 1, 3),
+            (insert_after, 2, 2),
+            (insert_before, 1, 3),
+            (insert_before, 2, 2),
+        ] {
+            let mut board = board_with_divider("abcd", Some(2), cursor);
+            let staged = insert(&mut board).unwrap();
+            assert_eq!(board.lists[0].divider, Some(divider_after));
+            let mut cmd = staged.to_cmd();
+            cmd.revert(&mut Context::from_board(&mut board));
+            assert_eq!(rows(&board.lists[0]), "ab|cd");
+            cmd.apply(&mut Context::from_board(&mut board));
+            assert_eq!(board.lists[0].divider, Some(divider_after));
+        }
+    }
+
+    #[test]
+    fn placing_the_divider_twice_sends_it_back_to_the_end() {
+        let mut board = board_with_divider("abc", None, 1);
+        let cmd = board.place_divider();
+        apply_checking_undo(&mut board, cmd);
+        assert_eq!(rows(&board.lists[0]), "ab|c");
+        board.show_dividers = false;
+        assert!(board.place_divider().is_none());
+        board.show_dividers = true;
+        let cmd = board.place_divider();
+        apply_checking_undo(&mut board, cmd);
+        assert_eq!(rows(&board.lists[0]), "abc");
+    }
+
+    fn divider_rows(board: &mut Board, edit_rect: Option<Rect>) -> Vec<u16> {
+        let mut terminal = Terminal::new(TestBackend::new(54, 17)).unwrap();
+        let frame = terminal
+            .draw(|frame| {
+                board.draw(frame, frame.area());
+                if let Some(rect) = edit_rect {
+                    board.render_items_below_edit(frame, rect);
+                }
+            })
+            .unwrap();
+        let column = board.column_item_areas[1];
+        let is_line = |y: &u16| {
+            (column.left()..column.right()).all(|x| frame.buffer[(x, *y)].symbol() == "─")
+        };
+        (0..17).filter(is_line).collect()
+    }
+
+    #[test]
+    fn the_divider_takes_the_empty_row_under_its_task() {
+        // Tasks take three rows each, from row 3 on.
+        for (divider, row) in [(Some(0), 2), (Some(1), 5), (Some(2), 8), (None, 11)] {
+            let mut board = board_with_divider("abc", divider, 0);
+            board.lists.truncate(1);
+            assert_eq!(divider_rows(&mut board, None), [row], "{divider:?}");
+            board.show_dividers = false;
+            assert_eq!(divider_rows(&mut board, None), [0; 0], "{divider:?}");
+        }
+    }
+
+    #[test]
+    fn a_divider_out_of_view_is_not_drawn() {
+        let mut board = board_with_divider("abcdefgh", Some(1), 7);
+        assert_eq!(divider_rows(&mut board, None), [0; 0]);
+        let mut board = board_with_divider("abcdefgh", None, 0);
+        assert_eq!(divider_rows(&mut board, None), [0; 0]);
+    }
+
+    #[test]
+    fn a_search_draws_the_divider_between_its_matches() {
+        let mut board = board_with_divider("abab", Some(3), 0);
+        board.filter = "a".to_string();
+        assert_eq!(divider_rows(&mut board, None), [8]);
+        board.filter = "b".to_string();
+        assert_eq!(divider_rows(&mut board, None), [5]);
+    }
+
+    #[test]
+    fn the_divider_moves_down_with_a_growing_title_while_editing() {
+        for (divider, row) in [(Some(1), 5), (Some(2), 10), (Some(3), 13), (None, 13)] {
+            let mut board = board_with_divider("abc", divider, 1);
+            board.editing_item_index = Some(1);
+            // Three title rows and the empty one, under the header in row 6.
+            let edit_rect = Rect::new(4, 7, 40, 4);
+            assert_eq!(
+                divider_rows(&mut board, Some(edit_rect)),
+                [row],
+                "{divider:?}"
+            );
+        }
     }
 
     /// Nine tasks, so that every item number is one digit wide.

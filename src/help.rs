@@ -54,6 +54,8 @@ pub fn show_help_popup(frame: &mut Frame) {
         ("Ctrl-PgUp/Dn", "Move item up or down a page"),
         ("m", "Mark or unmark item, to act on several"),
         ("Shift-Up/Down", "Mark items while moving up or down"),
+        ("-", "Put the divider under item, or at end"),
+        ("_", "Show or hide the dividers of all lists"),
         ("Shift-h", "Shuffle list right"),
         ("Shift-l", "Shuffle list left"),
         ("Tab", "Navigate to the item child-board"),

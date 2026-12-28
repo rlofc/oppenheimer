@@ -14,6 +14,8 @@ const BOARD_META_FILE: &str = "board.toml";
 
 #[derive(Default, Serialize, Deserialize)]
 struct BoardMeta {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    show_dividers: bool,
     #[serde(default, rename = "list")]
     lists: Vec<ListMeta>,
 }
@@ -21,8 +23,33 @@ struct BoardMeta {
 #[derive(Default, Serialize, Deserialize)]
 struct ListMeta {
     name: String,
+    /// The id of the task right above the divider, empty when it's on top.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    divider_after: Option<String>,
     #[serde(default)]
     items: Vec<String>,
+}
+
+impl ListMeta {
+    /// A divider under a task that's gone goes to the end, like an unplaced
+    /// one.
+    fn place_divider_in(&self, list: &mut BoardList) {
+        let tasks_above = match self.divider_after.as_deref() {
+            None => None,
+            Some("") => Some(0),
+            Some(anchor) => {
+                let last_above = self.items.iter().position(|id| id == anchor);
+                last_above.map(|index| index + 1)
+            }
+        };
+        match tasks_above {
+            Some(count) => {
+                let (ids_above, ids_below) = self.items.split_at(count);
+                list.place_divider_between(ids_above, ids_below);
+            }
+            None => list.divider = None,
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -230,7 +257,7 @@ fn list_membership(meta: &BoardMeta) -> HashMap<String, String> {
 }
 
 fn remove_keeping_cursor(list: &mut BoardList, index: usize) -> BoardItem {
-    let item = list.items.remove(index);
+    let item = list.remove_item(index);
     if let Some(selected) = list.selected_item_index {
         let shifted_up = index < selected;
         list.set_selection_index(if shifted_up { selected - 1 } else { selected });
@@ -240,7 +267,7 @@ fn remove_keeping_cursor(list: &mut BoardList, index: usize) -> BoardItem {
 }
 
 fn insert_keeping_cursor(list: &mut BoardList, index: usize, item: BoardItem) {
-    list.items.insert(index, item);
+    list.insert_item(index, item, false);
     if let Some(selected) = list.selected_item_index {
         if index <= selected {
             list.selected_item_index = Some(selected + 1);
@@ -254,6 +281,27 @@ fn sync_visible_cursor(list: &BoardList) {
     let mut state = list.state.borrow_mut();
     if state.selected().is_some() {
         state.select(list.selected_item_index);
+    }
+}
+
+/// A divider just placed here wins over one that another process placed.
+fn merge_external_dividers(board: &mut Board, disk_meta: &BoardMeta) {
+    if disk_meta.show_dividers != board.synced_show_dividers {
+        board.show_dividers = disk_meta.show_dividers;
+        board.synced_show_dividers = disk_meta.show_dividers;
+    }
+    for list in &mut board.lists {
+        let mut same_name = disk_meta.lists.iter().filter(|disk| disk.name == list.name);
+        let (Some(disk_list), None) = (same_name.next(), same_name.next()) else {
+            continue;
+        };
+        if disk_list.divider_after == list.synced_divider_anchor {
+            continue;
+        }
+        if !list.has_unsaved_divider {
+            disk_list.place_divider_in(list);
+        }
+        list.synced_divider_anchor = disk_list.divider_after.clone();
     }
 }
 
@@ -280,17 +328,19 @@ impl App {
         }
 
         let mut found_orphans = false;
+        self.boards[board_index].show_dividers = meta.show_dividers;
+        self.boards[board_index].synced_show_dividers = meta.show_dividers;
 
         for list_meta in meta.lists {
             let mut list = BoardList {
-                name: list_meta.name,
+                name: list_meta.name.clone(),
                 ..Default::default()
             };
-            for id in list_meta.items {
+            for id in &list_meta.items {
                 self.known_task_ids.insert(id.clone());
                 let task_path = dir.join(format!("{id}.md"));
-                let mut item = load_task_file(&task_path, &id);
-                let sub_dir = dir.join(&id);
+                let mut item = load_task_file(&task_path, id);
+                let sub_dir = dir.join(id);
                 if sub_dir.is_dir() {
                     self.boards
                         .push(Board::default().with_config(self.config.board_config.clone()));
@@ -302,6 +352,8 @@ impl App {
                 }
                 list.items.push(item);
             }
+            list_meta.place_divider_in(&mut list);
+            list.synced_divider_anchor = list_meta.divider_after;
             self.boards[board_index].lists.push(list);
         }
 
@@ -514,6 +566,9 @@ impl App {
         }
 
         self.adopt_orphan_tasks(board_index, dir, &disk_meta);
+        if self.staged.is_none() {
+            merge_external_dividers(&mut self.boards[board_index], &disk_meta);
+        }
     }
 
     /// Leaves out tasks that this session moved too.
@@ -619,7 +674,10 @@ impl App {
         fs::create_dir_all(dir)?;
         self.merge_external_list_changes(board_index, dir);
 
-        let mut meta = BoardMeta::default();
+        let mut meta = BoardMeta {
+            show_dividers: self.boards[board_index].show_dividers,
+            ..Default::default()
+        };
         let mut recursions: Vec<(usize, std::path::PathBuf)> = Vec::new();
         let mut keep_ids: HashSet<String> = HashSet::new();
         let id_config = self.config.ids;
@@ -629,7 +687,7 @@ impl App {
             for list in board.lists.iter_mut() {
                 let mut list_meta = ListMeta {
                     name: list.name.clone(),
-                    items: Vec::new(),
+                    ..Default::default()
                 };
                 for item in list.items.iter_mut() {
                     let is_new = item.id.is_empty();
@@ -660,6 +718,8 @@ impl App {
                         fs::remove_dir_all(&sub_dir)?;
                     }
                 }
+                // Read only now, since new tasks got their ids above.
+                list_meta.divider_after = list.divider_anchor().map(str::to_string);
                 meta.lists.push(list_meta);
             }
         }
@@ -690,6 +750,12 @@ impl App {
         write_board_meta(dir, &meta)?;
         self.synced_list_membership
             .insert(board_index, list_membership(&meta));
+        let board = &mut self.boards[board_index];
+        board.synced_show_dividers = meta.show_dividers;
+        for (list, list_meta) in board.lists.iter_mut().zip(meta.lists) {
+            list.synced_divider_anchor = list_meta.divider_after;
+            list.has_unsaved_divider = false;
+        }
 
         for (sub_index, sub_dir) in recursions {
             self.save_board_dir(sub_index, &sub_dir)?;
@@ -1191,6 +1257,236 @@ mod tests {
 
     fn texts(list: &BoardList) -> Vec<&str> {
         list.items.iter().map(|item| item.text.as_str()).collect()
+    }
+
+    /// One task per letter. Returns their ids.
+    fn save_tasks(app: &mut App, titles: &str) -> Vec<String> {
+        app.boards[0].lists.push(BoardList {
+            name: "To Do".to_string(),
+            items: titles
+                .split_inclusive(|_| true)
+                .map(BoardItem::new)
+                .collect(),
+            ..Default::default()
+        });
+        app.save_board();
+        let items = &app.boards[0].lists[0].items;
+        items.iter().map(|item| item.id.clone()).collect()
+    }
+
+    fn load_app(dir: &Path) -> App {
+        let mut app = setup_test_app(dir.to_path_buf());
+        app.boards[0] = Board::default();
+        app.load_board_from_root();
+        app
+    }
+
+    #[test]
+    fn dividers_survive_a_restart() {
+        let dir = temp_dir("divider_reload");
+        let mut app = setup_test_app(dir.clone());
+        save_tasks(&mut app, "ABC");
+        let untouched = fs::read_to_string(dir.join(BOARD_META_FILE)).unwrap();
+        assert!(!untouched.contains("divider"));
+
+        for divider in [Some(0), Some(2), Some(3), None] {
+            app.boards[0].lists[0].divider = divider;
+            app.boards[0].show_dividers = divider.is_some();
+            app.save_board();
+            let loaded = load_app(&dir);
+            assert_eq!(loaded.boards[0].lists[0].divider, divider);
+            assert_eq!(loaded.boards[0].show_dividers, divider.is_some());
+        }
+
+        assert_eq!(
+            fs::read_to_string(dir.join(BOARD_META_FILE)).unwrap(),
+            untouched
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_divider_placed_in_another_window_shows_up_and_is_not_saved_over() {
+        let dir = temp_dir("divider_other_window");
+        let mut other = setup_test_app(dir.clone());
+        save_tasks(&mut other, "ABC");
+        let mut here = load_app(&dir);
+        other.boards[0].lists[0].divider = Some(1);
+        other.boards[0].show_dividers = true;
+        other.save_board();
+
+        here.save_board();
+
+        assert_eq!(here.boards[0].lists[0].divider, Some(1));
+        assert!(here.boards[0].show_dividers);
+        assert_eq!(load_app(&dir).boards[0].lists[0].divider, Some(1));
+
+        other.boards[0].lists[0].divider = Some(3);
+        other.save_board();
+        select_task(&mut here, 1);
+        here.place_divider();
+        assert_eq!(here.boards[0].lists[0].divider, Some(2));
+        assert_eq!(load_app(&dir).boards[0].lists[0].divider, Some(2));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn select_task(app: &mut App, index: usize) {
+        app.boards[0].current_list = Some(0);
+        app.boards[0].lists[0].set_selection_index(index);
+        app.boards[0].lists[0].set_selection();
+    }
+
+    fn list_rows(app: &App) -> String {
+        let list = &app.boards[0].lists[0];
+        let mut rows: Vec<&str> = list.items.iter().map(|item| item.text.as_str()).collect();
+        rows.insert(list.divider.unwrap_or(rows.len()), "|");
+        rows.concat()
+    }
+
+    /// Two windows on the same board, both showing `AB|CD`.
+    fn two_windows(dir: &Path) -> (App, App) {
+        let mut other = setup_test_app(dir.to_path_buf());
+        save_tasks(&mut other, "ABCD");
+        other.boards[0].show_dividers = true;
+        other.boards[0].lists[0].divider = Some(2);
+        other.save_board();
+        let here = load_app(dir);
+        (other, here)
+    }
+
+    #[test]
+    fn a_task_added_at_the_divider_elsewhere_leaves_the_others_on_their_side() {
+        let dir = temp_dir("divider_added_elsewhere");
+        let (mut other, mut here) = two_windows(&dir);
+        other.boards[0].lists[0].insert_item(2, BoardItem::new("N"), true);
+        other.save_board();
+        assert_eq!(list_rows(&other), "ABN|CD");
+
+        here.idle_sync_board(0, &dir);
+
+        assert_eq!(list_rows(&here), "AB|CDN");
+
+        other.boards[0].lists[0].insert_item(3, BoardItem::new("M"), true);
+        other.save_board();
+        assert_eq!(list_rows(&other), "ABNM|CD");
+        here.idle_sync_board(0, &dir);
+        assert_eq!(list_rows(&here), "AB|CDNM");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_task_moved_across_the_divider_here_stays_across_it() {
+        let dir = temp_dir("divider_crossed_here");
+        let (mut other, mut here) = two_windows(&dir);
+        other.boards[0].lists[0].insert_item(2, BoardItem::new("N"), true);
+        other.save_board();
+
+        select_task(&mut here, 1);
+        let cmd = here.boards[0].deprioritize_selected_item();
+        here.apply_command(cmd);
+
+        assert_eq!(list_rows(&here), "A|BCDN");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tasks_reordered_elsewhere_stay_on_their_side_of_the_divider() {
+        let dir = temp_dir("divider_reordered_elsewhere");
+        let (mut other, mut here) = two_windows(&dir);
+        select_task(&mut other, 1);
+        let cmd = other.boards[0].prioritize_selected_item();
+        other.apply_command(cmd);
+        assert_eq!(list_rows(&other), "BA|CD");
+
+        here.idle_sync_board(0, &dir);
+
+        assert_eq!(list_rows(&here), "AB|CD");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_task_added_here_does_not_undo_a_divider_placed_elsewhere() {
+        let dir = temp_dir("divider_placed_elsewhere");
+        let (mut other, mut here) = two_windows(&dir);
+        select_task(&mut other, 0);
+        other.place_divider();
+        assert_eq!(list_rows(&other), "A|BCD");
+
+        here.boards[0].lists[0].insert_item(2, BoardItem::new("N"), true);
+        here.save_board();
+
+        assert_eq!(list_rows(&here), "A|BNCD");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_list_added_elsewhere_comes_with_its_divider() {
+        let dir = temp_dir("divider_new_list_elsewhere");
+        let (mut other, mut here) = two_windows(&dir);
+        other.boards[0].lists.push(BoardList {
+            name: "Doing".to_string(),
+            items: ["D", "E"].map(BoardItem::new).to_vec(),
+            divider: Some(1),
+            ..Default::default()
+        });
+        other.save_board();
+
+        here.save_board();
+
+        assert_eq!(here.boards[0].lists[1].divider, Some(1));
+        assert_eq!(load_app(&dir).boards[0].lists[1].divider, Some(1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn placing_a_hidden_divider_shows_it_under_the_selected_task() {
+        let dir = temp_dir("divider_place_hidden");
+        let mut app = setup_test_app(dir.clone());
+        let ids = save_tasks(&mut app, "ABC");
+        app.boards[0].lists.push(BoardList {
+            name: "Doing".to_string(),
+            ..Default::default()
+        });
+        app.save_board();
+        let mut cli = load_app(&dir);
+        assert_eq!(cli.file_into_list(&ids[0], "Doing"), Ok(true));
+        cli.save_board();
+
+        select_task(&mut app, 1);
+        app.place_divider();
+
+        assert_eq!(list_rows(&app), "B|C");
+        assert!(load_app(&dir).boards[0].show_dividers);
+        app.toggle_dividers();
+        select_task(&mut app, 0);
+        app.place_divider();
+        assert!(app.boards[0].show_dividers);
+        assert_eq!(list_rows(&app), "B|C");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_task_moved_away_elsewhere_leaves_the_divider_between_its_neighbours() {
+        let dir = temp_dir("divider_external_move");
+        let mut app = setup_test_app(dir.clone());
+        let ids = save_tasks(&mut app, "ABC");
+        app.boards[0].lists.push(BoardList {
+            name: "Doing".to_string(),
+            ..Default::default()
+        });
+        app.boards[0].lists[0].divider = Some(2);
+        app.save_board();
+
+        let mut cli = load_app(&dir);
+        assert_eq!(cli.file_into_list(&ids[1], "Doing"), Ok(true));
+        cli.save_board();
+        app.idle_sync_board(0, &dir);
+
+        for board in [&cli.boards[0], &app.boards[0], &load_app(&dir).boards[0]] {
+            assert_eq!(board.lists[0].divider, Some(1));
+            assert_eq!(board.lists[0].items.len(), 2);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn edit_file(path: &Path, title: &str, mtime: SystemTime) {

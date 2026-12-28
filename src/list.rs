@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
@@ -320,6 +321,12 @@ pub struct BoardList {
     pub selected_item_index: Option<usize>,
     pub width: u16,
     pub _color: Color,
+    /// How many tasks are above the divider. `None` until it's placed, which
+    /// keeps it under the last task.
+    pub divider: Option<usize>,
+    /// The divider's anchor as last read from or written to board.toml.
+    pub synced_divider_anchor: Option<String>,
+    pub has_unsaved_divider: bool,
 }
 
 impl BoardList {
@@ -329,6 +336,60 @@ impl BoardList {
             self.items.iter().filter(|item| !item.done).count(),
             self.items.len(),
         )
+    }
+
+    pub fn is_above_divider(&self, index: usize) -> bool {
+        self.divider.is_none_or(|divider| index < divider)
+    }
+
+    /// Between the two tasks around the divider, `above_divider` picks the
+    /// item's side. Anywhere else its index does.
+    pub fn insert_item(&mut self, index: usize, item: BoardItem, above_divider: bool) {
+        self.items.insert(index, item);
+        if let Some(divider) = &mut self.divider {
+            if index < *divider || (index == *divider && above_divider) {
+                *divider += 1;
+            }
+        }
+    }
+
+    pub fn remove_item(&mut self, index: usize) -> BoardItem {
+        if let Some(divider) = &mut self.divider {
+            if index < *divider {
+                *divider -= 1;
+            }
+        }
+        self.items.remove(index)
+    }
+
+    /// The id of the task right above the divider, empty when it's on top.
+    /// `None` until it's placed.
+    pub fn divider_anchor(&self) -> Option<&str> {
+        let tasks_above = self.divider?;
+        Some(
+            tasks_above
+                .checked_sub(1)
+                .map_or("", |last| &self.items[last].id),
+        )
+    }
+
+    /// Puts the divider where the fewest tasks end up on the wrong side. This
+    /// list can be in another order than the one the ids were read from.
+    pub fn place_divider_between(&mut self, ids_above: &[String], ids_below: &[String]) {
+        let ids_above: HashSet<&String> = ids_above.iter().collect();
+        let ids_below: HashSet<&String> = ids_below.iter().collect();
+        let (mut score, mut best_score, mut divider) = (0, 0, 0);
+        for (index, item) in self.items.iter().enumerate() {
+            if ids_above.contains(&item.id) {
+                score += 1;
+            } else if ids_below.contains(&item.id) {
+                score -= 1;
+            }
+            if score > best_score {
+                (best_score, divider) = (score, index + 1);
+            }
+        }
+        self.divider = Some(divider);
     }
 
     pub fn marked_indices(&self) -> Vec<usize> {
@@ -424,6 +485,7 @@ mod tests {
             selected_item_index: Some(1),
             width: 10,
             _color: Color::default(),
+            ..Default::default()
         };
 
         board_list.select_previous();
@@ -439,6 +501,7 @@ mod tests {
             selected_item_index: Some(0),
             width: 10,
             _color: Color::default(),
+            ..Default::default()
         };
 
         board_list.select_next();
@@ -454,6 +517,7 @@ mod tests {
             selected_item_index: None,
             width: 10,
             _color: Color::default(),
+            ..Default::default()
         };
 
         board_list.set_selection();
@@ -469,6 +533,7 @@ mod tests {
             selected_item_index: Some(1),
             width: 10,
             _color: Color::default(),
+            ..Default::default()
         };
 
         assert_eq!(board_list.get_selected_item_text(), Some("Item 2"));
@@ -483,6 +548,7 @@ mod tests {
             selected_item_index: Some(1),
             width: 10,
             _color: Color::default(),
+            ..Default::default()
         };
 
         assert_eq!(
@@ -500,6 +566,7 @@ mod tests {
             selected_item_index: Some(1),
             width: 10,
             _color: Color::default(),
+            ..Default::default()
         };
 
         if let Some(item) = board_list.current_item_mut() {

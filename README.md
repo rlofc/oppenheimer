@@ -145,6 +145,8 @@ If a `.templates` folder exists in the current directory, its `default.md` is us
 | `m`                            | Mark or unmark an item. The move keys above and `Space` then act on all marked items |
 | `Shift + Down` or `Shift + j`  | Mark the item and the one below; going back unmarks |
 | `Shift + Up` or `Shift + k`    | Mark the item and the one above; going back unmarks |
+| `-`                            | Put the list's divider under the item, or back at the end when it's there already |
+| `_`                            | Show or hide the dividers of all lists on the board |
 | `Shift + Left` or `Shift + h`  | Shuffle list forward          |
 | `Shift + Right` or `Shift + l` | Shuffle list back             |
 | `Enter`                        | Edit current item             |
@@ -168,6 +170,16 @@ If a `.templates` folder exists in the current directory, its `default.md` is us
 | `r`                            | Redo action                   |
 | `?`                            | Help                          |
 | `q`                            | Quit application              |
+
+### Dividers
+
+Each list has one divider, a line that splits it in two, e.g. into what's next and what can wait. Dividers are hidden until you press `_`, or place one with `-`. Each board remembers whether they show.
+
+- A divider stays at the end of its list until you place it. New items go above it.
+- Once placed, it keeps its spot between the items around it. An item moved with `Ctrl + Up` or `Ctrl + Down` crosses it as if it were a row, without passing any other item. While dividers are hidden, moves don't stop at them.
+- With the divider placed under the last item, whatever is added or moved to the end of the list lands below it.
+
+`board.toml` stores a placed divider as `divider_after`, the id of the item above it, left empty when the divider is at the top.
 
 ## Configuring using `config.toml`
 
@@ -226,6 +238,8 @@ Each style can have a foreground (`fg`) and a background (`bg`) color.
 - **`highlight_bg`**: Background color for items matching a committed search. Unlike the other entries this is a single color rather than an `fg`/`bg` pair, defaulting to a dark teal (`24`).
 
 - **`progress_complete`**, **`progress_high`**, **`progress_low`**: Foreground colors for the `(undone/total)` counter on a list's title. `progress_complete` (dark grey) is used when nothing is outstanding, and greys the list name out along with the counter; an empty list gets the grey counter but keeps its name legible, so a fresh board doesn't read as finished. `progress_high` (light green) is at least half done, `progress_low` (light yellow) is the rest. Single colors rather than `fg`/`bg` pairs, like `highlight_bg`.
+
+- **`divider`**: Color of the line that divides a list. A single color, defaulting to dark grey.
 
 - **`tag_glyphs`**: Glyphs shown at the end of an item's header line when its title has a matching tag, see below.
 

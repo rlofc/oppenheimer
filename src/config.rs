@@ -106,6 +106,8 @@ pub struct Styles {
     pub progress_high: Color,
     #[serde(default = "default_progress_low", with = "color_serde")]
     pub progress_low: Color,
+    #[serde(default = "default_divider", with = "color_serde")]
+    pub divider: Color,
     /// Shown in this order. It's a list, since a TOML table wouldn't keep the
     /// order.
     #[serde(default = "default_tag_glyphs")]
@@ -175,6 +177,10 @@ fn default_progress_low() -> Color {
     Color::LightYellow
 }
 
+fn default_divider() -> Color {
+    Color::DarkGray
+}
+
 impl Default for Styles {
     fn default() -> Self {
         Styles {
@@ -194,6 +200,7 @@ impl Default for Styles {
             progress_complete: default_progress_complete(),
             progress_high: default_progress_high(),
             progress_low: default_progress_low(),
+            divider: default_divider(),
             tag_glyphs: default_tag_glyphs(),
         }
     }

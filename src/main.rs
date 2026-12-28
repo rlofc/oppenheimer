@@ -1015,7 +1015,7 @@ impl App {
         if from_list == to_list {
             return Ok(false);
         }
-        let item = lists[from_list].items.remove(from_index);
+        let item = lists[from_list].remove_item(from_index);
         lists[to_list].items.push(item);
         Ok(true)
     }
@@ -1221,6 +1221,8 @@ impl App {
                                 KeyCode::Char('n') => self.active_board_mut().goto_next_highlight(),
                                 KeyCode::Enter => self.edit_current_item(),
                                 KeyCode::Char('m') => self.active_board_mut().toggle_mark(),
+                                KeyCode::Char('-') => self.place_divider(),
+                                KeyCode::Char('_') => self.toggle_dividers(),
                                 KeyCode::Esc => {
                                     let had_marks = self.active_board_mut().clear_marks();
                                     if !had_marks {
@@ -1627,6 +1629,22 @@ impl App {
         self.refresh_tasks_to_act_on();
         let cmd = self.active_board().toggle_done();
         self.apply_command(cmd);
+    }
+
+    fn place_divider(&mut self) {
+        let cmd = self.active_board().place_divider();
+        let were_shown = std::mem::replace(&mut self.active_board_mut().show_dividers, true);
+        if cmd.is_some() {
+            self.apply_command(cmd);
+        } else if !were_shown {
+            self.save_board();
+        }
+    }
+
+    fn toggle_dividers(&mut self) {
+        let board = self.active_board_mut();
+        board.show_dividers = !board.show_dividers;
+        self.save_board();
     }
 
     fn collect_done_items(&mut self) {

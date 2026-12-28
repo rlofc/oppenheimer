@@ -156,6 +156,7 @@ impl StagedCommand for AddListCommand {
 pub struct AddItemCommand {
     pub list: usize,
     pub item: usize,
+    pub above_divider: bool,
     pub value: BoardItem,
     pub bookmark: SelectionBookmark,
 }
@@ -163,13 +164,13 @@ pub struct AddItemCommand {
 impl Command for AddItemCommand {
     fn apply(&mut self, context: &mut Context) {
         let list = &mut context.board.lists[self.list];
-        list.items.insert(self.item, self.value.clone());
+        list.insert_item(self.item, self.value.clone(), self.above_divider);
         // The undo before this redo removed the task's file, so write it again.
         list.items[self.item].mark_dirty();
         self.bookmark.select(context.board);
     }
     fn revert(&mut self, context: &mut Context) {
-        context.board.lists[self.list].items.remove(self.item);
+        context.board.lists[self.list].remove_item(self.item);
         self.bookmark.select_with_offset(context.board, -1);
     }
 }
@@ -188,19 +189,20 @@ impl StagedCommand for AddItemCommand {
 pub struct DeleteItemCommand {
     pub list: usize,
     pub item: usize,
+    pub above_divider: bool,
     pub value: BoardItem,
     pub bookmark: SelectionBookmark,
 }
 
 impl Command for DeleteItemCommand {
     fn apply(&mut self, context: &mut Context) {
-        self.value = context.board.lists[self.list].items.remove(self.item);
+        self.value = context.board.lists[self.list].remove_item(self.item);
         context.board.lists[self.list].set_selection_index(self.item.saturating_sub(1));
         context.board.lists[self.list].set_selection();
     }
     fn revert(&mut self, context: &mut Context) {
         let list = &mut context.board.lists[self.list];
-        list.items.insert(self.item, self.value.clone());
+        list.insert_item(self.item, self.value.clone(), self.above_divider);
         // The save after the delete removed the task's file, so write it again.
         list.items[self.item].mark_dirty();
         list.items[self.item].marked = false;
@@ -233,6 +235,9 @@ pub struct MoveTasksCommand {
     pub to_list: usize,
     /// Where the block starts, counted once its tasks are taken out.
     pub to_index: usize,
+    pub tasks_above_divider: usize,
+    /// The block's side when it lands right at the divider of `to_list`.
+    pub lands_above_divider: bool,
     pub cursor_in_block: usize,
     pub bookmark: SelectionBookmark,
 }
@@ -248,7 +253,7 @@ impl Command for MoveTasksCommand {
             .from_indices
             .iter()
             .rev()
-            .map(|index| from_list.items.remove(*index))
+            .map(|index| from_list.remove_item(*index))
             .collect();
         block.reverse();
         from_list.set_selection_index(self.from_indices[0].saturating_sub(1));
@@ -257,7 +262,9 @@ impl Command for MoveTasksCommand {
         context.board.current_list = Some(self.to_list);
         let to_list = &mut context.board.lists[self.to_list];
         self.to_index = self.to_index.min(to_list.items.len());
-        to_list.items.splice(self.to_index..self.to_index, block);
+        for (index, item) in (self.to_index..).zip(block) {
+            to_list.insert_item(index, item, self.lands_above_divider);
+        }
         to_list.set_selection_index(self.to_index + self.cursor_in_block);
         to_list.set_selection();
     }
@@ -267,15 +274,45 @@ impl Command for MoveTasksCommand {
         if block_end > to_list.items.len() {
             return;
         }
-        let block: Vec<BoardItem> = to_list.items.drain(self.to_index..block_end).collect();
+        let mut block: Vec<BoardItem> = (self.to_index..block_end)
+            .rev()
+            .map(|index| to_list.remove_item(index))
+            .collect();
+        block.reverse();
         to_list.set_selection_index(self.to_index.saturating_sub(1));
         to_list.set_selection();
 
         let from_list = &mut context.board.lists[self.from_list];
-        for (index, item) in self.from_indices.iter().zip(block) {
-            from_list.items.insert(*index, item);
+        for (position, (index, item)) in self.from_indices.iter().zip(block).enumerate() {
+            from_list.insert_item(*index, item, position < self.tasks_above_divider);
         }
         self.bookmark.select(context.board);
+    }
+}
+
+pub struct PlaceDividerCommand {
+    pub list: usize,
+    pub old: Option<usize>,
+    pub new: Option<usize>,
+    pub bookmark: SelectionBookmark,
+}
+
+impl PlaceDividerCommand {
+    fn place(&self, divider: Option<usize>, board: &mut Board) {
+        let list = &mut board.lists[self.list];
+        // Another window can shorten the list between an undo and a redo.
+        list.divider = divider.map(|tasks_above| tasks_above.min(list.items.len()));
+        list.has_unsaved_divider = true;
+        self.bookmark.select(board);
+    }
+}
+
+impl Command for PlaceDividerCommand {
+    fn apply(&mut self, context: &mut Context) {
+        self.place(self.new, context.board);
+    }
+    fn revert(&mut self, context: &mut Context) {
+        self.place(self.old, context.board);
     }
 }
 
@@ -324,6 +361,7 @@ impl Command for YankItemCommand {
 pub struct CutItemCommand {
     pub list: usize,
     pub item: usize,
+    pub above_divider: bool,
     pub value: BoardItem,
     pub bookmark: SelectionBookmark,
     pub last_clipboard: Option<String>,
@@ -331,7 +369,7 @@ pub struct CutItemCommand {
 
 impl Command for CutItemCommand {
     fn apply(&mut self, context: &mut Context) {
-        self.value = context.board.lists[self.list].items.remove(self.item);
+        self.value = context.board.lists[self.list].remove_item(self.item);
         context.board.lists[self.list].set_selection_index(self.item.saturating_sub(1));
         context.board.lists[self.list].set_selection();
         self.last_clipboard = context.clipboard.clone();
@@ -339,7 +377,7 @@ impl Command for CutItemCommand {
     }
     fn revert(&mut self, context: &mut Context) {
         let list = &mut context.board.lists[self.list];
-        list.items.insert(self.item, self.value.clone());
+        list.insert_item(self.item, self.value.clone(), self.above_divider);
         list.items[self.item].mark_dirty();
         list.items[self.item].marked = false;
         self.bookmark.select(context.board);
@@ -350,19 +388,18 @@ impl Command for CutItemCommand {
 pub struct PasteItemCommand {
     pub list: usize,
     pub item: usize,
+    pub above_divider: bool,
     pub bookmark: SelectionBookmark,
 }
 
 impl Command for PasteItemCommand {
     fn apply(&mut self, context: &mut Context) {
-        context.board.lists[self.list].items.insert(
-            self.item,
-            BoardItem::new(&context.clipboard.as_ref().unwrap().clone()),
-        );
+        let item = BoardItem::new(context.clipboard.as_ref().unwrap());
+        context.board.lists[self.list].insert_item(self.item, item, self.above_divider);
         self.bookmark.select(context.board);
     }
     fn revert(&mut self, context: &mut Context) {
-        context.board.lists[self.list].items.remove(self.item);
+        context.board.lists[self.list].remove_item(self.item);
         self.bookmark.select_with_offset(context.board, -1);
     }
 }
@@ -371,6 +408,8 @@ impl Command for PasteItemCommand {
 /// order they're taken, so the last one ends up on top.
 pub struct CollectDoneItemsCommand {
     pub moves: Vec<(usize, usize)>,
+    /// Matches `moves` by index.
+    pub above_divider: Vec<bool>,
     pub to_list: usize,
     pub bookmark: SelectionBookmark,
 }
@@ -385,11 +424,11 @@ impl Command for CollectDoneItemsCommand {
 
         // From the end of each list, so that the indices to come stay valid.
         for (list, index) in self.moves.iter().rev() {
-            context.board.lists[*list].items.remove(*index);
+            context.board.lists[*list].remove_item(*index);
         }
 
         for item in taken {
-            context.board.lists[self.to_list].items.insert(0, item);
+            context.board.lists[self.to_list].insert_item(0, item, true);
         }
 
         clamp_selections(context.board);
@@ -399,16 +438,17 @@ impl Command for CollectDoneItemsCommand {
     }
 
     fn revert(&mut self, context: &mut Context) {
-        let mut taken: Vec<BoardItem> = context.board.lists[self.to_list]
-            .items
-            .drain(0..self.moves.len())
-            .collect();
         // The first one taken is at the bottom, so this gives the order of
         // `moves`.
-        taken.reverse();
+        let taken: Vec<BoardItem> = (0..self.moves.len())
+            .rev()
+            .map(|index| context.board.lists[self.to_list].remove_item(index))
+            .collect();
 
-        for ((list, index), item) in self.moves.iter().zip(taken) {
-            context.board.lists[*list].items.insert(*index, item);
+        for (((list, index), above_divider), item) in
+            self.moves.iter().zip(&self.above_divider).zip(taken)
+        {
+            context.board.lists[*list].insert_item(*index, item, *above_divider);
         }
         self.bookmark.select(context.board);
     }
