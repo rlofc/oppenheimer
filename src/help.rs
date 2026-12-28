@@ -20,8 +20,6 @@ pub fn show_help_popup(frame: &mut Frame) {
             .areas(area);
         area
     }
-    let area = center_vertical(center_horizontal(area, 60), 32);
-
     let block = Block::default()
         .title("Help")
         .padding(Padding::new(2, 2, 1, 1))
@@ -41,6 +39,8 @@ pub fn show_help_popup(frame: &mut Frame) {
         ("Ctrl-d", "Delete the current list"),
         ("Space", "Toggle current item strikethrough"),
         ("/", "Search for items"),
+        ("n", "Jump to the next search match"),
+        ("Shift-n", "Jump to the previous search match"),
         ("Down or j", "Move down"),
         ("Up or k", "Move up"),
         ("Right or l", "Move right"),
@@ -60,6 +60,12 @@ pub fn show_help_popup(frame: &mut Frame) {
         ("r", "Redo action"),
         ("q", "Quit"),
     ];
+    let header_rows = 1;
+    let border_rows = 2;
+    let padding_rows = 2;
+    let height = keybindings.len() as u16 + header_rows + border_rows + padding_rows;
+    let area = center_vertical(center_horizontal(area, 60), height);
+
     let mut items: Vec<ratatui::text::Line> = keybindings
         .iter()
         .map(|(key, action)| {

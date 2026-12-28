@@ -859,6 +859,7 @@ impl App {
                                 }
                                 KeyCode::Char('C') => self.copy_selected_item_title_with_id(),
                                 KeyCode::Char('O') => self.insert_item_before_current_selection(),
+                                KeyCode::Char('N') => self.active_board_mut().goto_prev_highlight(),
                                 _ => {}
                             }
                         } else if key.modifiers == KeyModifiers::CONTROL {
@@ -896,6 +897,7 @@ impl App {
                                 KeyCode::Char('v') => self.view_selected_item(),
                                 KeyCode::Char('e') => self.edit_selected_item(),
                                 KeyCode::Char('c') => self.copy_selected_item_id(),
+                                KeyCode::Char('n') => self.active_board_mut().goto_next_highlight(),
                                 KeyCode::Enter => self.edit_current_item(),
                                 KeyCode::Esc => {
                                     self.active_board_mut().highlight.clear();
@@ -948,7 +950,7 @@ impl App {
                     InputMode::EditItem => {
                         if let Some(ref mut textarea) = self.edit_textarea {
                             match key.code {
-                                KeyCode::Esc => {
+                                KeyCode::Esc | KeyCode::Enter => {
                                     let text =
                                         textarea.lines().first().cloned().unwrap_or_default();
                                     let list = self.active_board_mut().current_list.unwrap();
@@ -961,18 +963,6 @@ impl App {
                                     self.input_mode = InputMode::Normal;
                                     self.active_board_mut().editing_item_index = None;
                                     self.edit_textarea = None;
-                                }
-                                KeyCode::Enter => {
-                                    let text =
-                                        textarea.lines().first().cloned().unwrap_or_default();
-                                    let list = self.active_board_mut().current_list.unwrap();
-                                    let item = self.active_board_mut().lists[list]
-                                        .selected_item_index
-                                        .unwrap();
-                                    self.active_board_mut().lists[list].items[item].text = text;
-                                    self.refresh_current_item_content();
-                                    self.commit_board_command();
-                                    self.insert_item_to_current_list();
                                 }
                                 _ => {
                                     textarea.input(crossterm_to_input(key));
@@ -1170,7 +1160,16 @@ impl App {
                 item.content = load_template(None);
             }
             self.staged = Some(cmd);
-            self.input_mode = InputMode::EditItem
+            self.input_mode = InputMode::EditItem;
+            let list_idx = self.active_board().current_list.unwrap();
+            self.active_board_mut().editing_item_index =
+                self.active_board().lists[list_idx].selected_item_index;
+            self.edit_textarea = Some({
+                let mut ta = TextArea::default();
+                ta.set_wrap_mode(ratatui_textarea::WrapMode::Word);
+                ta.set_cursor_line_style(Style::new().bg(Color::Rgb(0, 0, 0)));
+                ta
+            });
         }
     }
 

@@ -205,6 +205,69 @@ impl Board {
             .unwrap_or(0)
     }
 
+    /// As `(list, item)`, in the order that `n` goes through them.
+    fn highlighted_positions(&self) -> Vec<(usize, usize)> {
+        let highlight = self.highlight.to_lowercase();
+        if highlight.is_empty() {
+            return Vec::new();
+        }
+        self.lists
+            .iter()
+            .enumerate()
+            .flat_map(|(list_index, list)| {
+                list.items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| item.searchable_text().to_lowercase().contains(&highlight))
+                    .map(move |(item_index, _)| (list_index, item_index))
+            })
+            .collect()
+    }
+
+    fn current_position(&self) -> (usize, usize) {
+        match self.current_list {
+            Some(list) => (list, self.lists[list].selected_item_index.unwrap_or(0)),
+            None => (0, 0),
+        }
+    }
+
+    pub fn goto_next_highlight(&mut self) {
+        let positions = self.highlighted_positions();
+        let current = self.current_position();
+        let target = positions
+            .iter()
+            .find(|p| **p > current)
+            .or_else(|| positions.first())
+            .copied();
+        if let Some((list, item)) = target {
+            self.select_position(list, item);
+        }
+    }
+
+    pub fn goto_prev_highlight(&mut self) {
+        let positions = self.highlighted_positions();
+        let current = self.current_position();
+        let target = positions
+            .iter()
+            .rev()
+            .find(|p| **p < current)
+            .or_else(|| positions.last())
+            .copied();
+        if let Some((list, item)) = target {
+            self.select_position(list, item);
+        }
+    }
+
+    fn select_position(&mut self, list: usize, item: usize) {
+        if let Some(current) = self.current_list.filter(|current| *current != list) {
+            // Hides the cursor only. The list still remembers its row.
+            self.lists[current].state.borrow_mut().select(None);
+        }
+        self.current_list = Some(list);
+        self.lists[list].set_selection_index(item);
+        self.lists[list].set_selection();
+    }
+
     pub fn current_list(&self) -> Option<&BoardList> {
         if let Some(current_list) = self.current_list {
             Some(&self.lists[current_list])
@@ -773,6 +836,81 @@ mod tests {
             self.clipboard = Some(content);
             self
         }
+    }
+
+    fn board_with_matches() -> Board {
+        Board {
+            lists: vec![
+                BoardList {
+                    items: vec![
+                        BoardItem::new("alpha match"),
+                        BoardItem::new("beta"),
+                        BoardItem::new("gamma match"),
+                    ],
+                    selected_item_index: Some(0),
+                    ..Default::default()
+                },
+                BoardList {
+                    items: vec![BoardItem::new("delta"), BoardItem::new("epsilon MATCH")],
+                    selected_item_index: Some(0),
+                    ..Default::default()
+                },
+            ],
+            current_list: Some(0),
+            highlight: "match".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn position(board: &Board) -> (usize, usize) {
+        (
+            board.current_list.unwrap(),
+            board.get_current_selection_index(),
+        )
+    }
+
+    #[test]
+    fn test_goto_next_highlight_walks_matches_and_wraps() {
+        let mut board = board_with_matches();
+        board.goto_next_highlight();
+        assert_eq!(position(&board), (0, 2));
+        board.goto_next_highlight();
+        assert_eq!(position(&board), (1, 1));
+        board.goto_next_highlight();
+        assert_eq!(position(&board), (0, 0));
+    }
+
+    #[test]
+    fn test_goto_prev_highlight_walks_matches_and_wraps() {
+        let mut board = board_with_matches();
+        board.goto_prev_highlight();
+        assert_eq!(position(&board), (1, 1));
+        board.goto_prev_highlight();
+        assert_eq!(position(&board), (0, 2));
+        board.goto_prev_highlight();
+        assert_eq!(position(&board), (0, 0));
+    }
+
+    #[test]
+    fn test_goto_highlight_is_relative_to_the_current_position() {
+        let mut board = board_with_matches();
+        board.move_down();
+        assert_eq!(position(&board), (0, 1));
+        board.goto_next_highlight();
+        assert_eq!(position(&board), (0, 2));
+        board.move_down();
+        board.goto_prev_highlight();
+        assert_eq!(position(&board), (0, 0));
+    }
+
+    #[test]
+    fn test_goto_highlight_without_a_search_term_does_nothing() {
+        let mut board = board_with_matches();
+        board.highlight.clear();
+        board.goto_next_highlight();
+        assert_eq!(position(&board), (0, 0));
+        board.goto_prev_highlight();
+        assert_eq!(position(&board), (0, 0));
     }
 
     #[test]

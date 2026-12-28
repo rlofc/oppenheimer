@@ -116,6 +116,8 @@ If a `.templates` folder exists in the current directory, its `default.md` is us
 | `Tab`                          | Open item sub-board           |
 | `Esc`                          | Go back to the previous board; clears a lingering search highlight |
 | `/`                            | Search                        |
+| `n`                            | Jump to the next search match |
+| `Shift + n` or `N`             | Jump to the previous search match |
 | `y`                            | Yank selected item            |
 | `x`                            | Cut selected item             |
 | `p`                            | Paste item                    |
