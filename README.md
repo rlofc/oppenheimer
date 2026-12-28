@@ -73,15 +73,44 @@ Tag a task `#spec-needed` and run `/specify`. It looks for the tagged tasks and 
 
 `/next` picks up the first OPEN, unclaimed task on the board and claims it, lighting up a red `CLAIMED` on the board. Claude works on it in a dedicated git worktree branched off `master`, and from there follows whatever other skills and guidelines your project carries. The branch is left for review. Nothing is merged, rebased or pushed unless you ask.
 
+### Recording plans
+
+A plan you approve in a chat is lost with it. To keep every task's plan next to the code, create an empty `plans/.oppenheimer` file beside your board folder and commit it. Without that file nothing changes, even if you have a `plans/` folder already.
+
+Claude then saves each plan as you approved it in `plans/<task_id>.md`, and links it from the task, right under the title:
+
+```markdown
+# Play a sandbox from menus #web
+
+Plan: plans/nipsoup5.md
+```
+
+The plan is never rewritten. Where the work ended up different, the plan file says so under `## Changes`, or says `None.`:
+
+```markdown
+# Plan for nipsoup5
+
+<the plan, as approved>
+
+## Changes
+
+- 2026-12-27: Menus list ten moves, not all of them. The full list didn't fit a
+  phone. Decided by the owner.
+```
+
+If the plan is a drawing or another file, put a `Blueprint: <path>` line in place of its text. Paths start from the folder that holds the board. A task that needs no plan says why, as in `Plan: none, built as part of kaimnist`.
+
+`claim` reminds the agent to save the plan, and `close` refuses a task without one. Closing a task yourself in the TUI is never checked.
+
 ## Command line
 
 - `oppenheimer <board_name>` opens the board in the TUI, creating the folder if it doesn't exist yet.
 - `oppenheimer <board_name> add "title #tag1 #tag2"` adds a task to the board's `UNLISTED` list, without touching `board.toml`. `--template=custom` seeds its content from `.templates/custom.md`. `--list=name` files it straight into that list instead.
 - `oppenheimer <board_name> print` prints one labeled line per task. `--list=name` and `--open` narrow it down.
-- `oppenheimer <board_name> claim <task_id_or_path> --id=<agent_id>` marks a task as claimed by that agent.
+- `oppenheimer <board_name> claim <task_id_or_path> --id=<agent_id>` marks a task as claimed by that agent. Where [plans are recorded](#recording-plans), it also reminds the agent to save the plan, on stderr.
 - `oppenheimer <board_name> move <task_id_or_path> --list=name` moves a task to the end of that list.
 - `oppenheimer <board_name> status <task_id_or_path> "running tests"` posts a status line, shown under the task's title until it's closed. Lines are kept in `<board_name>/.status/`, which git ignores. From a git worktree it posts to the same board in the main checkout.
-- `oppenheimer <board_name> close --id=<task_id_or_path>` marks a task done. Idempotent.
+- `oppenheimer <board_name> close --id=<task_id_or_path>` marks a task done. Idempotent. Where [plans are recorded](#recording-plans), it refuses a task whose plan is missing or doesn't list its changes.
 - `oppenheimer <board_name> next [--list=name]` prints the first OPEN, unclaimed task in "next" or "todo".
 - `oppenheimer <board_name> migrate <old_board.md>` converts a pre-0.6 single-file board into a board folder. See [Moving from 0.5.x to 0.6](#moving-from-05x-to-06).
 - `oppenheimer <board_name> install-skill` installs the Claude Code skill, wired to this board.

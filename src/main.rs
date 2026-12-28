@@ -66,6 +66,7 @@ mod help;
 mod ids;
 mod list;
 mod migrate;
+mod plans;
 mod search;
 mod status;
 mod storage;
@@ -114,7 +115,7 @@ fn find_template(start: &Path, name: &str) -> Option<PathBuf> {
 
 const SKILL_TEMPLATE: &str = r#"---
 name: oppenheimer
-description: Capture TODOs, gaps, caveats, and actionable follow-up items you notice while working on this project as tasks on its oppenheimer board, so nothing gets lost. Also use this when asked what to work on next, to pick up a task, or to claim one before starting implementation. Use any time you detect a new todo, gap, caveat, or actionable task - not just when explicitly asked to make a list.
+description: Capture TODOs, gaps, caveats, and actionable follow-up items you notice while working on this project as tasks on its oppenheimer board, so nothing gets lost. Also use this when asked what to work on next, to pick up a task, or to claim one before starting implementation. Also use this when a task's plan is approved or changes, and before closing a task. Use any time you detect a new todo, gap, caveat, or actionable task - not just when explicitly asked to make a list.
 ---
 
 # Oppenheimer task capture
@@ -135,7 +136,7 @@ Whenever you notice a new TODO, gap, bug, caveat, or any other actionable follow
 - `oppenheimer {board_name} claim <task_id_or_path> --id=<agent_id>` - marks a task as claimed by `<agent_id>` and prints its file path. `<task_id_or_path>` accepts either the bare id or a full path (e.g. what `add`/`print` return).
 - `oppenheimer {board_name} move <task_id_or_path> --list=name` - moves a task to the end of list `name` (case-insensitive) and prints its file path. Moving it to the list it's already in changes nothing. Fails, listing the board's lists, if there's no such list.
 - `oppenheimer {board_name} status <task_id_or_path> "short status"` - appends a status line to a task. The board shows the task's latest line under its title until it's closed. Lines are kept in `{board_name}/.status/`, which git ignores. Run from a git worktree, it posts to the same board in the main checkout.
-- `oppenheimer {board_name} close --id=<task_id_or_path>` - marks a task as done and prints its file path. `<task_id_or_path>` accepts either the bare id or a full path.
+- `oppenheimer {board_name} close --id=<task_id_or_path>` - marks a task as done and prints its file path. `<task_id_or_path>` accepts either the bare id or a full path. Where plans are recorded, it refuses a task without one (see Recording the plan).
 - `oppenheimer {board_name} next [--list=name]` - prints the path of the first OPEN, unclaimed task in `--list` (or a list named "next"/"todo" if omitted), and nothing (non-zero exit) if there isn't one. Read-only.
 
 ## Workflow
@@ -189,6 +190,20 @@ The branch itself stays; only the worktree checkout goes away. Report that branc
 
 Always use a worktree for this, even if you believe the change is small or safe enough to make directly on `master` - never assume that on your own. If you think working on `master` is warranted for a given task, stop and ask the user first instead of just doing it.
 
+## Recording the plan
+
+Where `plans/.oppenheimer` exists beside `{board_name}/`, every task's plan is kept in that `plans/` folder.
+
+Once the plan is approved, and before the first code edit, save it as approved in `plans/<task_id>.md`, in the task's worktree. End it with a `## Changes` heading. Then add this line to the task file, right under its title:
+
+    Plan: plans/<task_id>.md
+
+Never rewrite an approved plan. When the work departs from it, add an entry under `## Changes` right away: the date, what changed, why, and who decided.
+
+When the plan is a blueprint, `plans/<task_id>.md` holds a `Blueprint: <path>` line in place of the plan's text, and the `## Changes` list. Leave the approved blueprint as it is. A change big enough to redraw gets a new blueprint file, linked from its entry under `## Changes`.
+
+A plan for several tasks goes under the first one's id, and the others link to it. A task that needs no plan says why: `Plan: none, <why>`. The same goes for a task that is dropped or was already done: `Plan: none, no longer needed`. If it has a plan, say so under `## Changes` instead.
+
 ## Posting status
 
 While you work on a claimed task, post a short status line whenever what you're doing changes: when you start, at each milestone, when tests fail or pass, and when you're blocked or waiting on the user. The user watches these on the board to follow your progress.
@@ -202,6 +217,8 @@ Keep each line to a few words in the present tense, like "reading the parser", "
 ## Closing a task
 
 Before closing, capture any leftover gaps, new tasks, or unaddressed bugs you noticed while implementing this one as separate tasks on the board (de-dupe first, then `add` - see Workflow above). Do this now rather than only mentioning them in the summary below, so they end up as tracked tasks - not just prose - and are committed together with the rest of your changes if you're working in a worktree.
+
+Where plans are recorded, compare the plan with what you built first. List every difference under its `## Changes`, or write `None.` there. `close` refuses a task whose plan is missing or whose `## Changes` is empty.
 
 Once you're done implementing a task - or you've confirmed it was already handled - close it:
 
@@ -540,8 +557,15 @@ fn main() {
                 eprintln!("claim requires --id=<agent_id>.");
                 std::process::exit(1);
             };
-            match App::claim_task(board_name.into(), &task_ref, &agent_id) {
-                Ok(path) => println!("{}", path.display()),
+            match App::claim_task(board_name.clone().into(), &task_ref, &agent_id) {
+                Ok(path) => {
+                    println!("{}", path.display());
+                    let task_id = path.file_stem().unwrap_or_default().to_string_lossy();
+                    if let Some(reminder) = plans::claim_reminder(Path::new(&board_name), &task_id)
+                    {
+                        eprintln!("{reminder}");
+                    }
+                }
                 Err(err) => {
                     eprintln!("{err}");
                     std::process::exit(1);
@@ -913,11 +937,12 @@ impl App {
         }
         let task_id = task_id_from_ref(task_ref)?;
 
-        let mut app = App::new(board_dir, false);
+        let mut app = App::new(board_dir.clone(), false);
         let Some(item) = app.find_root_item_mut(&task_id) else {
             return Err(format!("No task with id '{task_id}' found on this board."));
         };
         if !item.done {
+            plans::check_recorded(&board_dir, &task_id, &item.content)?;
             item.toggle();
         }
         app.save_board();
