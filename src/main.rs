@@ -83,16 +83,32 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Padding, Paragraph, Wrap},
 };
 
-/// Reads `.templates/<name>.md`, or `default.md` without a name. A missing
-/// template leaves the task empty.
 fn load_template(name: Option<&str>) -> String {
-    let filename = match name {
-        Some(name) => format!(".templates/{name}.md"),
-        None => ".templates/default.md".to_string(),
-    };
-    std::fs::read_to_string(filename)
+    std::env::current_dir()
+        .ok()
+        .and_then(|dir| find_template(&dir, name.unwrap_or("default")))
+        .and_then(|path| std::fs::read_to_string(path).ok())
         .map(|s| s.trim_end().to_string())
         .unwrap_or_default()
+}
+
+/// Stops at the repository root. Outside a repository only `start` is searched,
+/// so a stray template in the home folder isn't used.
+fn find_template(start: &Path, name: &str) -> Option<PathBuf> {
+    let template_in = |dir: &Path| {
+        let path = dir.join(".templates").join(format!("{name}.md"));
+        path.is_file().then_some(path)
+    };
+    let is_repo_root = |dir: &Path| dir.join(".git").exists() || dir.join(".jj").exists();
+
+    let Some(root) = start.ancestors().find(|dir| is_repo_root(dir)) else {
+        return template_in(start);
+    };
+    start
+        .ancestors()
+        .take_while(|dir| *dir != root)
+        .chain(std::iter::once(root))
+        .find_map(template_in)
 }
 
 const SKILL_TEMPLATE: &str = r#"---
@@ -102,7 +118,9 @@ description: Capture TODOs, gaps, caveats, and actionable follow-up items you no
 
 # Oppenheimer task capture
 
-This project tracks work on an oppenheimer kanban board named `{board_name}`, stored as `./{board_name}/`.
+This project tracks work on oppenheimer kanban boards named `{board_name}`. It may have one board or several. A board at the repository root, `./{board_name}/`, is the main one. Where there isn't one, a task goes on the board of the subproject it is about (a package, crate, app or service), kept as `{board_name}/` in that subproject's directory. List the boards with `find . -path '*/{board_name}/board.toml'`.
+
+`oppenheimer {board_name} ...` works on the `./{board_name}/` of the directory it runs in, so run every command below from the directory that holds the board you mean. If neither the repository root nor the work's subproject has a board, ask which one to use.
 
 Whenever you notice a new TODO, gap, bug, caveat, or any other actionable follow-up while working in this project, capture it as a task on the board instead of letting it live only in your response.
 
@@ -118,7 +136,7 @@ Whenever you notice a new TODO, gap, bug, caveat, or any other actionable follow
 
 ## Workflow
 
-1. **De-dupe first.** Run `oppenheimer {board_name} print --open` and check whether a task with the same intent already exists, regardless of exact wording. If it does, don't add another. If a similar one turns up CLOSED (drop `--open` to see it) but the issue has resurfaced, add a fresh task rather than trying to reopen the old one.
+1. **De-dupe first.** Run `oppenheimer {board_name} print --open` on the board the task belongs to and check whether a task with the same intent already exists, regardless of exact wording. If it does, don't add another. If a similar one turns up CLOSED (drop `--open` to see it) but the issue has resurfaced, add a fresh task rather than trying to reopen the old one.
 2. **Add the task.** Only once you've confirmed it isn't a duplicate, run `oppenheimer {board_name} add "short, specific title #relevant-tags"`. Note the file path it prints.
 3. **Fill in the task file at that path.**
    - If the file already has content below the title (a template was applied), adhere to that template: keep its headings/checklist structure and fill in each section faithfully instead of writing freeform notes.
@@ -138,11 +156,20 @@ Either way, before you start implementation, claim the task:
 
 Use a stable, identifiable value for `<your-agent-id>` (e.g. `claude`, or a more specific session/agent name if you have one) so it's clear who has it. This is purely informational - it marks the task as claimed (shown as a "CLAIMED" tag on the board) and does not lock or restrict it, but claim it up front regardless so the person tracking the board can see it's being worked.
 
+Then commit the claim on `master` yourself, before creating any branch:
+
+    git add {board_name}/
+    git commit -m "Claim <task_id>: <task title>"
+
+Commit the task file and `board.toml` together - and the task file itself too if you only just added it, so a freshly written task is committed by the same commit that claims it. Keep this commit limited to the board: if you have unrelated changes in your working tree, stage only the board paths (`git add {board_name}/board.toml <task_file_path>`) rather than everything. A worktree branches off `master` as it currently stands, so the claim has to land on `master` first or the branch won't have a task file to attach its implementation summary to.
+
+If you're on a branch other than `master` when you claim, don't commit onto it - say so and ask the user how to proceed.
+
 Before you actually start implementing, consider that the task may already be done - by an earlier session, or as a side effect of other work since it was written. Briefly check the current state of whatever it describes (read the relevant code/behavior, don't just trust the task text) before assuming the work is still outstanding. If it turns out to already be handled, say so and close it out (see below) rather than redoing it.
 
 ## Implementing a task
 
-Before creating a branch, make sure the task itself - the file at the path `claim`/`next` gave you, and its entry in `board.toml` - has a version with spec details committed on `master`. A worktree branches off `master` as it currently stands, so a missing task won't exist there yet, and your implementation commit won't have a task file to attach its summary to. If a committed version with a spec does not exist in master, stop and ask the user to commit it before proceeding - don't commit it yourself on their behalf.
+By this point the claim commit above has put the task file and its `board.toml` entry on `master`, so the worktree will see them. If you skipped that step, do it now - don't branch off a `master` that lacks the task.
 
 Do the actual implementation in a dedicated git worktree branched off `master`, not directly on your current branch, so the change stays isolated until it's reviewed:
 
@@ -247,10 +274,25 @@ const NEXT_COMMAND_TEMPLATE: &str = r#"---
 description: Pick up the next open task from the oppenheimer kanban board
 ---
 
-Use the `oppenheimer` skill to pick the next task off the board: run
-`oppenheimer {board_name} next` to find the first OPEN, unclaimed task (in the
-"next"/"todo" list), claim it, verify it isn't already done, and then follow
-the skill's "Picking up a task" workflow before starting implementation.
+Use the `oppenheimer` skill to pick the next task off a board. Run every
+`oppenheimer {board_name}` command below from the directory that holds the
+board's `{board_name}/` folder.
+
+## Choosing the board
+
+- If invoked with an argument, it names the directory that holds the board,
+  e.g. `/next path/to/subproject`. Use that board.
+- Otherwise, if the repository root has a `./{board_name}/`, use it.
+- Otherwise, list the boards with `find . -path '*/{board_name}/board.toml'`
+  and run `oppenheimer {board_name} next` on each. If exactly one prints a
+  task, take it. If several do, list each board with its candidate (id +
+  title) and ask the user which to pick. If none do, say so and stop.
+
+## Picking it up
+
+`oppenheimer {board_name} next` prints the first OPEN, unclaimed task in the
+"next"/"todo" list. Claim it, verify it isn't already done, and follow the
+skill's "Picking up a task" workflow before starting implementation.
 "#;
 
 const SPECIFY_COMMAND_TEMPLATE: &str = r#"---
@@ -259,23 +301,30 @@ description: Detail out kanban task(s) tagged 'spec-needed' using the task file 
 
 Use the `oppenheimer` skill's CLI (see its SKILL.md for the full command
 reference) to find and flesh out task(s) tagged `spec-needed` on the
-`{board_name}` board.
+project's `{board_name}` boards. Run every `oppenheimer {board_name}`
+command below from the directory that holds the board's `{board_name}/`
+folder.
 
 ## Finding the task(s)
 
 - If invoked with an argument (a task id or path), work on that task
-  directly regardless of its tags.
-- Otherwise, run `oppenheimer {board_name} print --open` and filter to tasks
+  directly regardless of its tags. A bare id only resolves on its own
+  board, so find it in the boards' `print` output first.
+- Otherwise, list the boards with `find . -path '*/{board_name}/board.toml'`,
+  run `oppenheimer {board_name} print --open` on each, and filter to tasks
   whose `tags=` list includes `spec-needed`. If none turn up, say so and
-  stop. If more than one turns up, list them (id + title) and ask the user
-  which to detail first — don't silently batch through all of them.
+  stop. If more than one turns up, list them (board, id + title) and ask
+  the user which to detail first — don't silently batch through all of
+  them.
 
 ## Detailing a task
 
-A task tagged `spec-needed` already has the `.templates/default.md`
+A task tagged `spec-needed` normally has the `.templates/default.md`
 skeleton — Story plus a Gherkin-style Specification, both still holding
 the template's placeholder HTML comments. Read the file at its printed
-path first.
+path first. If it has no skeleton (`add` ran somewhere without a
+`.templates/`), take the structure from `.templates/default.md` beside
+the board, or else at the repository root.
 
 1. Build context before writing anything: read the title and remaining
    tags, then look for relevant background — grep `designs/*.md` for a
@@ -1720,5 +1769,74 @@ impl App {
 
     fn help(&mut self) {
         self.input_mode = InputMode::Help;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("oppenheimer_test_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn add_template(dir: &Path, name: &str) -> PathBuf {
+        fs::create_dir_all(dir.join(".templates")).unwrap();
+        let path = dir.join(".templates").join(format!("{name}.md"));
+        fs::write(&path, "## Story").unwrap();
+        path
+    }
+
+    #[test]
+    fn find_template_prefers_the_nearest() {
+        let root = temp_dir("template_nearest");
+        fs::create_dir(root.join(".git")).unwrap();
+        add_template(&root, "default");
+        let sub = root.join("sub");
+        let nearest = add_template(&sub, "default");
+        let deep = sub.join("deep");
+        fs::create_dir_all(&deep).unwrap();
+
+        assert_eq!(find_template(&deep, "default"), Some(nearest));
+    }
+
+    #[test]
+    fn find_template_falls_back_to_the_repo_root() {
+        let root = temp_dir("template_root");
+        fs::write(root.join(".git"), "gitdir: elsewhere").unwrap();
+        let at_root = add_template(&root, "default");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+
+        assert_eq!(find_template(&sub, "default"), Some(at_root));
+        assert_eq!(find_template(&sub, "missing"), None);
+    }
+
+    #[test]
+    fn find_template_stops_at_the_repo_root() {
+        let outer = temp_dir("template_stop");
+        add_template(&outer, "default");
+        let repo = outer.join("repo");
+        fs::create_dir_all(repo.join(".jj")).unwrap();
+        let sub = repo.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+
+        assert_eq!(find_template(&sub, "default"), None);
+    }
+
+    #[test]
+    fn find_template_outside_a_repo_searches_only_the_start() {
+        let outer = temp_dir("template_no_repo");
+        let here = add_template(&outer, "default");
+        let sub = outer.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+
+        assert_eq!(find_template(&outer, "default"), Some(here));
+        assert_eq!(find_template(&sub, "default"), None);
     }
 }
