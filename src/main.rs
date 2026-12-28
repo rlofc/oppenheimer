@@ -1136,6 +1136,12 @@ impl App {
                                 KeyCode::Right | KeyCode::Char('L') => {
                                     self.shuffle_list_back();
                                 }
+                                KeyCode::Down | KeyCode::Char('J') => {
+                                    self.active_board_mut().extend_marks_down()
+                                }
+                                KeyCode::Up | KeyCode::Char('K') => {
+                                    self.active_board_mut().extend_marks_up()
+                                }
                                 KeyCode::Char('C') => self.copy_selected_item_title_with_id(),
                                 KeyCode::Char('O') => self.insert_item_before_current_selection(),
                                 KeyCode::Char('D') => self.collect_done_items(),
@@ -1189,11 +1195,15 @@ impl App {
                                 KeyCode::Char('c') => self.copy_selected_item_id(),
                                 KeyCode::Char('n') => self.active_board_mut().goto_next_highlight(),
                                 KeyCode::Enter => self.edit_current_item(),
+                                KeyCode::Char('m') => self.active_board_mut().toggle_mark(),
                                 KeyCode::Esc => {
-                                    self.active_board_mut().highlight.clear();
-                                    self.pop_board();
+                                    let had_marks = self.active_board_mut().clear_marks();
+                                    if !had_marks {
+                                        self.active_board_mut().highlight.clear();
+                                        self.pop_board();
+                                    }
                                 }
-                                KeyCode::Char(' ') => self.toggle_selected_item(),
+                                KeyCode::Char(' ') => self.toggle_done(),
                                 KeyCode::Tab => self.push_board(),
                                 KeyCode::Down | KeyCode::Char('j') => {
                                     self.active_board_mut().move_down()
@@ -1404,6 +1414,17 @@ impl App {
         }
     }
 
+    fn refresh_tasks_to_act_on(&mut self) {
+        let dir = self.active_board_dir();
+        let board = self.active_board_mut();
+        let tasks = board.tasks_to_act_on().unwrap_or_default();
+        if let Some(list) = board.current_list_mut() {
+            for index in tasks {
+                storage::refresh_item_from_disk(&dir, &mut list.items[index]);
+            }
+        }
+    }
+
     fn idle_refresh(&mut self) {
         // This would get in the way of an edit, a search or a popup.
         if self.input_mode != InputMode::Normal {
@@ -1577,16 +1598,10 @@ impl App {
         }
     }
 
-    fn toggle_selected_item(&mut self) {
-        self.refresh_current_item();
-        if let Some(mut cmd) = self.active_board_mut().toggle_selected_item() {
-            let mut context = self.make_context();
-            cmd.apply(&mut context);
-            self.undo
-                .push_front(BoardCommand::new(self.active_board_index(), cmd));
-            self.save_board();
-            self.redo.clear();
-        }
+    fn toggle_done(&mut self) {
+        self.refresh_tasks_to_act_on();
+        let cmd = self.active_board().toggle_done();
+        self.apply_command(cmd);
     }
 
     fn collect_done_items(&mut self) {
@@ -1619,6 +1634,7 @@ impl App {
             self.undo
                 .push_front(BoardCommand::new(self.active_board_index(), cmd));
             self.save_board();
+            self.redo.clear();
         }
     }
 
@@ -1873,6 +1889,7 @@ impl App {
             };
             board_command.command.revert(&mut context);
             self.clipboard = context.clipboard;
+            self.boards[board_command.board_index].clear_marks_outside_current_list();
             self.redo.push_front(board_command);
             self.save_board();
         }
@@ -1897,6 +1914,7 @@ impl App {
             };
             board_command.command.apply(&mut context);
             self.clipboard = context.clipboard;
+            self.boards[board_command.board_index].clear_marks_outside_current_list();
             self.undo.push_front(board_command);
             self.save_board();
         }
@@ -2237,6 +2255,59 @@ mod tests {
         assert!(!is_move(KeyCode::PageDown, KeyModifiers::NONE));
         assert!(!is_move(KeyCode::Char('d'), KeyModifiers::CONTROL));
         assert!(!is_move(KeyCode::Char('N'), KeyModifiers::SHIFT));
+    }
+
+    #[test]
+    fn moving_a_list_right_drops_the_redo_history() {
+        let dir = temp_dir("redo_after_list_move");
+        let (mut app, _) = board_with_inbox_and_todo(&dir);
+        app.boards[0].current_list = Some(0);
+        app.boards[0].lists[0].set_selection_index(1);
+        app.move_to_next_list();
+        app.undo();
+
+        app.shuffle_list_back();
+        app.redo();
+
+        assert_eq!(titles(&app.boards[0].lists[0]), vec!["Task C"]);
+        assert_eq!(titles(&app.boards[0].lists[1]), vec!["Task A", "Task B"]);
+    }
+
+    #[test]
+    fn undoing_a_delete_brings_the_task_back_unmarked() {
+        let dir = temp_dir("undo_marked_delete");
+        let (mut app, _) = board_with_inbox_and_todo(&dir);
+        app.boards[0].current_list = Some(0);
+        app.boards[0].lists[0].set_selection_index(0);
+        app.active_board_mut().toggle_mark();
+
+        app.delete_selected_item();
+        app.undo();
+
+        assert_eq!(titles(&app.boards[0].lists[0]), vec!["Task A", "Task B"]);
+        assert!(!app.active_board_mut().clear_marks());
+    }
+
+    #[test]
+    fn closing_marked_tasks_keeps_edits_made_on_disk() {
+        let dir = temp_dir("close_marked");
+        let (mut app, id_a) = board_with_inbox_and_todo(&dir);
+        app.boards[0].current_list = Some(0);
+        app.boards[0].lists[0].set_selection_index(0);
+        app.active_board_mut().extend_marks_down();
+        let path = dir.join(format!("{id_a}.md"));
+        fs::write(
+            &path,
+            "+++\ndone = false\n+++\n# Task A\n\nAdded by an agent\n",
+        )
+        .unwrap();
+
+        app.toggle_done();
+
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("Added by an agent"), "{saved}");
+        assert!(saved.contains("done = true"), "{saved}");
+        assert!(app.boards[0].lists[0].items.iter().all(|item| item.done));
     }
 
     #[test]

@@ -31,6 +31,8 @@ pub struct BoardItem {
     pub dirty: bool,
     /// The last status line an agent posted. The task file doesn't have it.
     pub status: Option<String>,
+    /// Picked to be acted on together with the list's other marked tasks.
+    pub marked: bool,
     /// The task file's modification time when it was last read. `None` while
     /// that's too recent to tell a later edit apart.
     pub read_at_mtime: Option<SystemTime>,
@@ -51,6 +53,7 @@ impl BoardItem {
             claimed: None,
             dirty: false,
             status: None,
+            marked: false,
             read_at_mtime: None,
         }
     }
@@ -88,15 +91,19 @@ impl BoardItem {
             }
         };
 
+        let fringe = if self.marked {
+            &styles.fringe_marked
+        } else if self.board.is_some() {
+            &styles.fringe_on
+        } else {
+            &styles.fringe_off
+        };
+
         let (s, o) = textwrap::unfill(&self.text);
         let wrapped_text = textwrap::wrap(&s, wrapping_presets(o.width(column_width - 1)));
         for line_text in wrapped_text.iter() {
             let mut line = Line::default();
-            if self.board.is_some() {
-                line += "▍".fg(styles.fringe_on.fg).bg(bg(styles.fringe_on.bg));
-            } else {
-                line += "▍".fg(styles.fringe_off.fg).bg(bg(styles.fringe_off.bg));
-            }
+            line += "▍".fg(fringe.fg).bg(bg(fringe.bg));
             let line_string = line_text.to_string();
             let mut action = String::new();
             let mut in_hash = false;
@@ -307,6 +314,15 @@ impl BoardList {
             self.items.iter().filter(|item| !item.done).count(),
             self.items.len(),
         )
+    }
+
+    pub fn marked_indices(&self) -> Vec<usize> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.marked)
+            .map(|(index, _)| index)
+            .collect()
     }
 
     pub fn select_previous(&mut self) {
@@ -531,6 +547,24 @@ mod tests {
 
         item.done = true;
         assert!(!item.searchable_text().contains("blocked"));
+    }
+
+    #[test]
+    fn marking_a_task_changes_only_its_fringe_color() {
+        let styles = config::Styles::default();
+        let unmarked = BoardItem::new("Fix login #urgent");
+        let mut marked = unmarked.clone();
+        marked.marked = true;
+
+        let mut expected = unmarked.styled_text(0, 1, 30, false, false, &styles);
+        expected.lines[1].spans[0].style.fg = Some(styles.fringe_marked.fg);
+
+        assert_eq!(
+            marked.styled_text(0, 1, 30, false, false, &styles),
+            expected
+        );
+        assert_ne!(styles.fringe_marked.fg, styles.fringe_on.fg);
+        assert_ne!(styles.fringe_marked.fg, styles.fringe_off.fg);
     }
 
     #[test]

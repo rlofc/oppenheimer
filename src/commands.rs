@@ -130,6 +130,8 @@ impl Command for DeleteListCommand {
     fn revert(&mut self, context: &mut Context) {
         let mut restored = self.value.clone();
         for item in restored.items.iter_mut() {
+            item.marked = false;
+            // The save after the delete removed the files, so write them again.
             item.mark_dirty();
         }
         context.board.lists.insert(self.list, restored);
@@ -201,6 +203,7 @@ impl Command for DeleteItemCommand {
         list.items.insert(self.item, self.value.clone());
         // The save after the delete removed the task's file, so write it again.
         list.items[self.item].mark_dirty();
+        list.items[self.item].marked = false;
         self.bookmark.select(context.board);
     }
 }
@@ -222,92 +225,81 @@ impl Command for ShuffleListCommand {
     }
 }
 
-pub struct ShuffleItemCommand {
-    pub list: usize,
-    pub from_index: usize,
-    pub to_index: usize,
-    pub bookmark: SelectionBookmark,
-}
-
-impl Command for ShuffleItemCommand {
-    fn apply(&mut self, context: &mut Context) {
-        let current_list = &mut context.board.lists[self.list];
-        let item = current_list.items.remove(self.from_index);
-        current_list.items.insert(self.to_index, item);
-        current_list.set_selection_index(self.to_index);
-        current_list.set_selection();
-    }
-    fn revert(&mut self, context: &mut Context) {
-        let current_list = &mut context.board.lists[self.list];
-        let item = current_list.items.remove(self.to_index);
-        current_list.items.insert(self.from_index, item);
-        self.bookmark.select(context.board);
-    }
-}
-
-pub struct MoveItemCommand {
+/// Moves the tasks as one block, in list order. Both lists can be the same one.
+pub struct MoveTasksCommand {
     pub from_list: usize,
-    pub from_index: usize,
+    /// Ascending.
+    pub from_indices: Vec<usize>,
     pub to_list: usize,
+    /// Where the block starts, counted once its tasks are taken out.
     pub to_index: usize,
+    pub cursor_in_block: usize,
     pub bookmark: SelectionBookmark,
 }
 
-impl Command for MoveItemCommand {
+impl Command for MoveTasksCommand {
     fn apply(&mut self, context: &mut Context) {
-        let current_list = &mut context.board.lists[self.from_list];
-        if let Some(item) = current_list.items.get(self.from_index).cloned() {
-            current_list.items.remove(self.from_index);
-            // Selects the task above the moved one, instead of the first in the list.
-            current_list.set_selection_index(self.from_index.saturating_sub(1));
-            current_list.set_selection();
-
-            context.board.current_list = Some(self.to_list);
-            let current_list = &mut context.board.lists[self.to_list];
-            if self.to_index < current_list.items.len() {
-                current_list.items.insert(self.to_index, item);
-                current_list.set_selection_index(self.to_index);
-            } else {
-                current_list.items.push(item);
-                current_list.set_selection_index(current_list.items.len().saturating_sub(1));
-            }
-            self.to_index = current_list.selected_item_index.unwrap();
-            // The item isn't marked dirty, since only board.toml says which list
-            // it's in.
-            current_list.set_selection();
+        let from_list = &mut context.board.lists[self.from_list];
+        // Skip a stale redo: another window can change a list in between.
+        if self.from_indices[self.from_indices.len() - 1] >= from_list.items.len() {
+            return;
         }
+        let mut block: Vec<BoardItem> = self
+            .from_indices
+            .iter()
+            .rev()
+            .map(|index| from_list.items.remove(*index))
+            .collect();
+        block.reverse();
+        from_list.set_selection_index(self.from_indices[0].saturating_sub(1));
+        from_list.set_selection();
+
+        context.board.current_list = Some(self.to_list);
+        let to_list = &mut context.board.lists[self.to_list];
+        self.to_index = self.to_index.min(to_list.items.len());
+        to_list.items.splice(self.to_index..self.to_index, block);
+        to_list.set_selection_index(self.to_index + self.cursor_in_block);
+        to_list.set_selection();
     }
     fn revert(&mut self, context: &mut Context) {
-        let current_list = &mut context.board.lists[self.to_list];
-        if let Some(item) = current_list.items.get(self.to_index).cloned() {
-            current_list.items.remove(self.to_index);
-            current_list.set_selection_index(self.to_index.saturating_sub(1));
-            current_list.set_selection();
+        let to_list = &mut context.board.lists[self.to_list];
+        let block_end = self.to_index + self.from_indices.len();
+        if block_end > to_list.items.len() {
+            return;
+        }
+        let block: Vec<BoardItem> = to_list.items.drain(self.to_index..block_end).collect();
+        to_list.set_selection_index(self.to_index.saturating_sub(1));
+        to_list.set_selection();
 
-            context.board.current_list = Some(self.from_list);
-            let current_list = &mut context.board.lists[self.from_list];
-            current_list.items.insert(self.from_index, item);
+        let from_list = &mut context.board.lists[self.from_list];
+        for (index, item) in self.from_indices.iter().zip(block) {
+            from_list.items.insert(*index, item);
         }
         self.bookmark.select(context.board);
     }
 }
 
-pub struct ToggleItemCommand {
+pub struct ToggleTasksCommand {
     pub list: usize,
-    pub item: usize,
+    pub items: Vec<usize>,
     pub bookmark: SelectionBookmark,
 }
 
-impl Command for ToggleItemCommand {
+impl ToggleTasksCommand {
+    fn toggle(&self, board: &mut Board) {
+        for index in &self.items {
+            board.lists[self.list].items[*index].toggle();
+        }
+        self.bookmark.select(board);
+    }
+}
+
+impl Command for ToggleTasksCommand {
     fn apply(&mut self, context: &mut Context) {
-        let current_list = &mut context.board.lists[self.list];
-        current_list.items[self.item].toggle();
-        self.bookmark.select(context.board);
+        self.toggle(context.board);
     }
     fn revert(&mut self, context: &mut Context) {
-        let current_list = &mut context.board.lists[self.list];
-        current_list.items[self.item].toggle();
-        self.bookmark.select(context.board);
+        self.toggle(context.board);
     }
 }
 
@@ -349,6 +341,7 @@ impl Command for CutItemCommand {
         let list = &mut context.board.lists[self.list];
         list.items.insert(self.item, self.value.clone());
         list.items[self.item].mark_dirty();
+        list.items[self.item].marked = false;
         self.bookmark.select(context.board);
         context.clipboard = self.last_clipboard.clone();
     }

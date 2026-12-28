@@ -93,6 +93,8 @@ pub struct Styles {
     pub tag_hashsign: Style,
     pub fringe_on: Style,
     pub fringe_off: Style,
+    #[serde(default = "default_fringe_marked")]
+    pub fringe_marked: Style,
     pub selected: Style,
     /// Background of the tasks that match a committed search.
     #[serde(default = "default_highlight_bg", with = "color_serde")]
@@ -104,6 +106,10 @@ pub struct Styles {
     pub progress_high: Color,
     #[serde(default = "default_progress_low", with = "color_serde")]
     pub progress_low: Color,
+}
+
+fn default_fringe_marked() -> Style {
+    Style::with_fg(Color::LightMagenta)
 }
 
 fn default_highlight_bg() -> Color {
@@ -132,6 +138,7 @@ impl Default for Styles {
             tag_hashsign: Style::with_fg(Color::DarkGray),
             fringe_on: Style::with_fg(Color::LightBlue),
             fringe_off: Style::with_fg(Color::Indexed(239)),
+            fringe_marked: default_fringe_marked(),
             selected: Style {
                 fg: Color::default(),
                 bg: Color::Indexed(235),

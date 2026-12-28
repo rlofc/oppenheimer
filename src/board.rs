@@ -3,6 +3,7 @@ use crate::{
     config::{BoardConfig, Styles},
     list::*,
 };
+
 use std::ops::Range;
 
 use ratatui::{
@@ -12,6 +13,15 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{List, ListItem, ListState, Paragraph},
 };
+
+/// Tasks marked by going up or down with Shift held, from the row where
+/// that began to the row it last reached.
+#[derive(Clone)]
+struct MarkRun {
+    list: usize,
+    start: usize,
+    end: usize,
+}
 
 #[derive(Clone, Default)]
 pub struct Board {
@@ -24,6 +34,7 @@ pub struct Board {
     pub column_title_areas: Vec<Rect>,
     pub column_item_areas: Vec<Rect>,
     pub editing_item_index: Option<usize>,
+    mark_run: Option<MarkRun>,
 }
 
 impl Board {
@@ -45,6 +56,76 @@ impl Board {
         if self.current_list.is_some() {
             self.lists[self.current_list.unwrap()].select_previous()
         }
+    }
+
+    pub fn toggle_mark(&mut self) {
+        let Some(item) = self
+            .current_list_mut()
+            .and_then(|list| list.current_item_mut())
+        else {
+            return;
+        };
+        item.marked = !item.marked;
+        self.clear_marks_outside_current_list();
+    }
+
+    pub fn extend_marks_down(&mut self) {
+        self.extend_marks(BoardList::select_next);
+    }
+
+    pub fn extend_marks_up(&mut self) {
+        self.extend_marks(BoardList::select_previous);
+    }
+
+    /// Going back along a run of marks unmarks each task left behind.
+    fn extend_marks(&mut self, step: fn(&mut BoardList)) {
+        let Some(list_index) = self.current_list else {
+            return;
+        };
+        let list = &mut self.lists[list_index];
+        let start = list.selected_item_index;
+        step(list);
+        let Some(reached) = list.selected_item_index else {
+            return;
+        };
+        let left = start.unwrap_or(reached);
+        let run_start = self
+            .mark_run
+            .take()
+            .filter(|run| run.list == list_index && run.end == left)
+            .filter(|run| {
+                let rows = run.start.min(left)..=run.start.max(left);
+                let items = list.items.get(rows).unwrap_or_default();
+                !items.is_empty() && items.iter().all(|item| item.marked)
+            })
+            .map_or(left, |run| run.start);
+        let is_going_back = reached.abs_diff(run_start) < left.abs_diff(run_start);
+        list.items[left].marked = !is_going_back;
+        list.items[reached].marked = true;
+        self.mark_run = Some(MarkRun {
+            list: list_index,
+            start: run_start,
+            end: reached,
+        });
+        self.clear_marks_outside_current_list();
+    }
+
+    pub fn clear_marks_outside_current_list(&mut self) {
+        let current_list = self.current_list;
+        for (index, list) in self.lists.iter_mut().enumerate() {
+            if Some(index) != current_list {
+                list.items.iter_mut().for_each(|item| item.marked = false);
+            }
+        }
+    }
+
+    /// Returns whether anything was marked.
+    pub fn clear_marks(&mut self) -> bool {
+        let mut had_marks = false;
+        for item in self.lists.iter_mut().flat_map(|list| &mut list.items) {
+            had_marks |= std::mem::take(&mut item.marked);
+        }
+        had_marks
     }
 
     pub fn move_page_down(&mut self) {
@@ -336,100 +417,97 @@ impl Board {
         }
     }
 
-    pub fn prioritize_selected_item(&mut self) -> Option<Box<dyn Command>> {
-        if let Some(current_list_index) = self.current_list {
-            let current_list = self.current_list_mut().unwrap();
-            if let Some(selected_item_index) = current_list.selected_item_index {
-                if selected_item_index > 0 {
-                    let cmd = ShuffleItemCommand {
-                        list: current_list_index,
-                        from_index: selected_item_index,
-                        to_index: selected_item_index - 1,
-                        bookmark: self.get_selection_bookmark(),
-                    };
-                    return Some(Box::new(cmd));
-                }
-            }
-        }
-        None
+    pub fn prioritize_selected_item(&self) -> Option<Box<dyn Command>> {
+        self.move_within_list(|block| block.start.saturating_sub(1))
     }
 
-    pub fn deprioritize_selected_item(&mut self) -> Option<Box<dyn Command>> {
-        if let Some(current_list_index) = self.current_list {
-            let current_list = self.current_list_mut().unwrap();
-            if let Some(selected_item_index) = current_list.selected_item_index {
-                if selected_item_index < current_list.items.len() - 1 {
-                    let cmd = ShuffleItemCommand {
-                        list: current_list_index,
-                        from_index: selected_item_index,
-                        to_index: selected_item_index + 1,
-                        bookmark: self.get_selection_bookmark(),
-                    };
-                    return Some(Box::new(cmd));
-                }
-            }
-        }
-        None
+    pub fn deprioritize_selected_item(&self) -> Option<Box<dyn Command>> {
+        self.move_within_list(|block| block.start + 1)
     }
 
     pub fn prioritize_selected_item_by_a_page(&self) -> Option<Box<dyn Command>> {
-        self.shuffle_selected_item_to(self.index_a_page_up()?)
+        let items = &self.current_list()?.items;
+        self.move_within_list(|block| {
+            let page = self.tasks_in_a_page(items[..block.start].iter().rev());
+            block.start.saturating_sub(page)
+        })
     }
 
     pub fn deprioritize_selected_item_by_a_page(&self) -> Option<Box<dyn Command>> {
-        self.shuffle_selected_item_to(self.index_a_page_down()?)
+        let items = &self.current_list()?.items;
+        self.move_within_list(|block| block.start + self.tasks_in_a_page(items[block.end..].iter()))
     }
 
-    fn shuffle_selected_item_to(&self, to_index: usize) -> Option<Box<dyn Command>> {
-        let list = self.current_list?;
-        let from_index = self.lists[list].selected_item_index?;
-        if to_index == from_index {
-            return None;
+    /// The marked tasks in list order, or the selected one when none is marked.
+    pub fn tasks_to_act_on(&self) -> Option<Vec<usize>> {
+        let list = self.current_list()?;
+        let marked = list.marked_indices();
+        if marked.is_empty() {
+            list.selected_item_index.map(|selected| vec![selected])
+        } else {
+            Some(marked)
         }
-        Some(Box::new(ShuffleItemCommand {
-            list,
-            from_index,
+    }
+
+    /// Moves the tasks as one block to the start `new_start` picks. With gaps
+    /// between them, they gather around the cursor instead.
+    fn move_within_list(
+        &self,
+        new_start: impl FnOnce(Range<usize>) -> usize,
+    ) -> Option<Box<dyn Command>> {
+        let list_index = self.current_list?;
+        let list = &self.lists[list_index];
+        let tasks = self.tasks_to_act_on()?;
+        let block = tasks[0]..tasks[0] + tasks.len();
+        let cursor = list.selected_item_index.unwrap_or(block.start);
+        let tasks_above_cursor = tasks.partition_point(|task| *task < cursor);
+
+        let has_gaps = tasks[tasks.len() - 1] >= block.end;
+        let to_index = if has_gaps {
+            cursor - tasks_above_cursor
+        } else {
+            let last_start = list.items.len() - tasks.len();
+            let to_index = new_start(block.clone()).min(last_start);
+            if to_index == block.start {
+                return None;
+            }
+            to_index
+        };
+
+        Some(Box::new(MoveTasksCommand {
+            from_list: list_index,
+            to_list: list_index,
             to_index,
+            cursor_in_block: tasks_above_cursor.min(tasks.len() - 1),
+            from_indices: tasks,
             bookmark: self.get_selection_bookmark(),
         }))
     }
 
-    pub fn move_to_prev_list(&mut self, index: usize) -> Option<Box<dyn Command>> {
-        if let Some(current_list_index) = self.current_list {
-            if current_list_index > 0 {
-                let current_list = self.current_list_mut().unwrap();
-                if let Some(selected_item_index) = current_list.selected_item_index {
-                    let cmd = MoveItemCommand {
-                        from_list: current_list_index,
-                        to_list: current_list_index - 1,
-                        from_index: selected_item_index,
-                        to_index: index,
-                        bookmark: self.get_selection_bookmark(),
-                    };
-                    return Some(Box::new(cmd));
-                }
-            }
-        }
-        None
+    pub fn move_to_prev_list(&mut self, to_index: usize) -> Option<Box<dyn Command>> {
+        self.move_to_list(self.current_list?.checked_sub(1)?, to_index)
     }
 
-    pub fn move_to_next_list(&mut self, target_index: usize) -> Option<Box<dyn Command>> {
-        if let Some(current_list_index) = self.current_list {
-            if current_list_index < self.lists.len() - 1 {
-                let current_list = self.current_list_mut().unwrap();
-                if let Some(selected_item_index) = current_list.selected_item_index {
-                    let cmd = MoveItemCommand {
-                        from_list: current_list_index,
-                        to_list: current_list_index + 1,
-                        from_index: selected_item_index,
-                        to_index: target_index,
-                        bookmark: self.get_selection_bookmark(),
-                    };
-                    return Some(Box::new(cmd));
-                }
-            }
+    pub fn move_to_next_list(&mut self, to_index: usize) -> Option<Box<dyn Command>> {
+        self.move_to_list(self.current_list? + 1, to_index)
+    }
+
+    fn move_to_list(&mut self, to_list: usize, to_index: usize) -> Option<Box<dyn Command>> {
+        if to_list >= self.lists.len() {
+            return None;
         }
-        None
+        let from_indices = self.tasks_to_act_on()?;
+        // With marks left in the target list, the next move would take those
+        // tasks instead of the ones that just landed.
+        self.clear_marks_outside_current_list();
+        Some(Box::new(MoveTasksCommand {
+            from_list: self.current_list?,
+            from_indices,
+            to_list,
+            to_index,
+            cursor_in_block: 0,
+            bookmark: self.get_selection_bookmark(),
+        }))
     }
 
     /// `None` when there's nothing to sweep, to keep that out of the undo
@@ -453,6 +531,7 @@ impl Board {
             return None;
         }
 
+        self.clear_marks();
         Some(Box::new(CollectDoneItemsCommand {
             moves,
             to_list: last_list,
@@ -594,18 +673,18 @@ impl Board {
             .or_else(|| None)
     }
 
-    pub fn toggle_selected_item(&mut self) -> Option<Box<dyn Command>> {
-        self.current_list
-            .and_then(|current_list| {
-                self.lists[current_list].selected_item_index.map(|pos| {
-                    Box::new(ToggleItemCommand {
-                        list: current_list,
-                        item: pos,
-                        bookmark: self.get_selection_bookmark(),
-                    }) as Box<dyn Command>
-                })
-            })
-            .or_else(|| None)
+    /// Closes the tasks to act on, or reopens them when all are done.
+    pub fn toggle_done(&self) -> Option<Box<dyn Command>> {
+        let list = self.current_list?;
+        let tasks = &self.lists[list].items;
+        let mut items = self.tasks_to_act_on()?;
+        let closing = items.iter().any(|index| !tasks[*index].done);
+        items.retain(|index| tasks[*index].done != closing);
+        Some(Box::new(ToggleTasksCommand {
+            list,
+            items,
+            bookmark: self.get_selection_bookmark(),
+        }))
     }
 
     pub fn shuffle_list_forward(&mut self) -> Option<Box<dyn Command>> {
@@ -1077,6 +1156,14 @@ mod tests {
     }
 
     #[test]
+    fn a_sweep_clears_marks() {
+        let mut board = board_with_done_items();
+        board.toggle_mark();
+        sweep(&mut board);
+        assert!(!board.clear_marks());
+    }
+
+    #[test]
     fn test_sweep_moves_the_selection_to_the_last_list() {
         let mut board = board_with_done_items();
         board.lists[0].set_selection_index(2);
@@ -1266,6 +1353,262 @@ mod tests {
                 .unwrap(),
             "item 1"
         );
+    }
+
+    fn board_with_scattered_marks(cursor: usize) -> Board {
+        let list = |names: &[&str]| list_of(names.iter().map(|n| BoardItem::new(n)).collect());
+        let mut board = Board {
+            lists: vec![list(&["A", "B", "C", "D", "E", "F"]), list(&["X", "Y"])],
+            current_list: Some(0),
+            ..Default::default()
+        };
+        for index in [0, 2, 4] {
+            board.lists[0].items[index].marked = true;
+        }
+        board.lists[0].set_selection_index(cursor);
+        board
+    }
+
+    fn run(board: &mut Board, cmd: Option<Box<dyn Command>>) -> Box<dyn Command> {
+        let mut cmd = cmd.expect("expected a move");
+        cmd.apply(&mut Context::from_board(board));
+        cmd
+    }
+
+    #[test]
+    fn marked_tasks_move_to_the_next_list_in_list_order() {
+        let mut board = board_with_scattered_marks(0);
+        let cmd = board.move_to_next_list(0);
+        let mut cmd = run(&mut board, cmd);
+        assert_eq!(texts(&board, 0), ["B", "D", "F"]);
+        assert_eq!(texts(&board, 1), ["A", "C", "E", "X", "Y"]);
+        assert_eq!(marks(&board), [vec![], vec![0, 1, 2]]);
+        assert_eq!(board.current_position(), (1, 0));
+
+        cmd.revert(&mut Context::from_board(&mut board));
+        assert_eq!(texts(&board, 0), ["A", "B", "C", "D", "E", "F"]);
+        assert_eq!(texts(&board, 1), ["X", "Y"]);
+        assert_eq!(board.current_position(), (0, 0));
+
+        cmd.apply(&mut Context::from_board(&mut board));
+        assert_eq!(texts(&board, 0), ["B", "D", "F"]);
+        assert_eq!(texts(&board, 1), ["A", "C", "E", "X", "Y"]);
+    }
+
+    #[test]
+    fn a_block_lands_at_the_end_of_a_shorter_list() {
+        let mut board = board_with_scattered_marks(4);
+        let cmd = board.move_to_next_list(4);
+        let mut cmd = run(&mut board, cmd);
+        assert_eq!(texts(&board, 1), ["X", "Y", "A", "C", "E"]);
+        assert_eq!(board.current_position(), (1, 2));
+
+        cmd.revert(&mut Context::from_board(&mut board));
+        assert_eq!(texts(&board, 0), ["A", "B", "C", "D", "E", "F"]);
+    }
+
+    #[test]
+    fn scattered_marks_gather_around_the_cursor_then_move_as_a_block() {
+        let mut board = board_with_scattered_marks(2);
+        let cmd = board.deprioritize_selected_item();
+        let mut gather = run(&mut board, cmd);
+        assert_eq!(texts(&board, 0), ["B", "A", "C", "E", "D", "F"]);
+        assert_eq!(board.get_current_selection_index(), 2);
+
+        let cmd = board.deprioritize_selected_item();
+        let mut step = run(&mut board, cmd);
+        assert_eq!(texts(&board, 0), ["B", "D", "A", "C", "E", "F"]);
+        assert_eq!(board.get_current_selection_index(), 3);
+
+        step.revert(&mut Context::from_board(&mut board));
+        gather.revert(&mut Context::from_board(&mut board));
+        assert_eq!(texts(&board, 0), ["A", "B", "C", "D", "E", "F"]);
+        assert_eq!(board.get_current_selection_index(), 2);
+    }
+
+    #[test]
+    fn marks_gather_beside_an_unmarked_cursor() {
+        let mut board = board_with_scattered_marks(5);
+        let cmd = board.prioritize_selected_item();
+        run(&mut board, cmd);
+        assert_eq!(texts(&board, 0), ["B", "D", "A", "C", "E", "F"]);
+        assert_eq!(board.get_current_selection_index(), 4);
+    }
+
+    #[test]
+    fn a_block_stops_at_both_ends_of_the_list() {
+        let mut board = board_with_a_list_of_pages();
+        board.extend_marks_down();
+        assert!(board.prioritize_selected_item().is_none());
+        assert!(board.prioritize_selected_item_by_a_page().is_none());
+
+        let cmd = board.deprioritize_selected_item_by_a_page();
+        run(&mut board, cmd);
+        assert_eq!(marks(&board), [[3, 4]]);
+        let cmd = board.deprioritize_selected_item_by_a_page();
+        run(&mut board, cmd);
+        assert_eq!(marks(&board), [[6, 7]]);
+        assert!(board.deprioritize_selected_item().is_none());
+        assert!(board.deprioritize_selected_item_by_a_page().is_none());
+    }
+
+    #[test]
+    fn moving_an_unmarked_task_drops_marks_in_other_lists() {
+        let mut board = board_with_scattered_marks(0);
+        board.move_right();
+        let cmd = board.move_to_prev_list(0);
+        run(&mut board, cmd);
+        assert_eq!(marks(&board), [[], []] as [[usize; 0]; 2]);
+
+        let cmd = board.move_to_next_list(0);
+        run(&mut board, cmd);
+        assert_eq!(texts(&board, 1), ["X", "Y"]);
+    }
+
+    fn done_flags(board: &Board) -> Vec<bool> {
+        board.lists[0].items.iter().map(|item| item.done).collect()
+    }
+
+    #[test]
+    fn toggling_marked_tasks_closes_the_open_ones_then_reopens_all() {
+        let mut board = board_with_scattered_marks(0);
+        board.lists[0].items[2].done = true;
+        let before = done_flags(&board);
+
+        let cmd = board.toggle_done();
+        let mut close = run(&mut board, cmd);
+        assert_eq!(done_flags(&board), [true, false, true, false, true, false]);
+        assert_eq!(marks(&board)[0], [0, 2, 4]);
+
+        let cmd = board.toggle_done();
+        let mut reopen = run(&mut board, cmd);
+        assert_eq!(done_flags(&board), [false; 6]);
+
+        reopen.revert(&mut Context::from_board(&mut board));
+        close.revert(&mut Context::from_board(&mut board));
+        assert_eq!(done_flags(&board), before);
+    }
+
+    #[test]
+    fn toggling_without_marks_changes_only_the_selected_task() {
+        let mut board = board_with_scattered_marks(1);
+        board.clear_marks();
+        let cmd = board.toggle_done();
+        run(&mut board, cmd);
+        assert_eq!(
+            done_flags(&board),
+            [false, true, false, false, false, false]
+        );
+    }
+
+    fn marks(board: &Board) -> Vec<Vec<usize>> {
+        board.lists.iter().map(BoardList::marked_indices).collect()
+    }
+
+    #[test]
+    fn marking_in_another_list_starts_over() {
+        let mut board = boards_with_two_short_lists();
+        board.toggle_mark();
+        board.move_down();
+        board.move_down();
+        board.toggle_mark();
+        assert_eq!(marks(&board), [vec![0, 2], vec![]]);
+
+        board.move_right();
+        board.toggle_mark();
+        assert_eq!(marks(&board), [vec![], vec![0]]);
+
+        board.toggle_mark();
+        assert_eq!(marks(&board), [vec![], vec![]]);
+    }
+
+    #[test]
+    fn extending_marks_covers_a_run_and_shrinks_on_the_way_back() {
+        let mut board = board_with_a_list_of_pages();
+        for _ in 0..3 {
+            board.extend_marks_down();
+        }
+        assert_eq!(marks(&board), [[0, 1, 2, 3]]);
+
+        board.extend_marks_up();
+        assert_eq!(marks(&board), [[0, 1, 2]]);
+        assert_eq!(board.get_current_selection_index(), 2);
+    }
+
+    #[test]
+    fn a_run_that_meets_another_mark_keeps_both() {
+        let mut board = board_with_a_list_of_pages();
+        board.lists[0].set_selection_index(4);
+        board.toggle_mark();
+        board.move_up();
+        board.move_up();
+        for _ in 0..3 {
+            board.extend_marks_down();
+        }
+        assert_eq!(marks(&board), [[2, 3, 4, 5]]);
+    }
+
+    #[test]
+    fn a_run_starts_over_once_its_marks_are_cleared() {
+        let mut board = board_with_a_list_of_pages();
+        board.extend_marks_down();
+        board.extend_marks_down();
+        board.clear_marks();
+        board.extend_marks_up();
+        assert_eq!(marks(&board), [[1, 2]]);
+    }
+
+    #[test]
+    fn a_run_starts_over_once_its_block_moves() {
+        let mut board = board_with_a_list_of_pages();
+        board.lists[0].set_selection_index(2);
+        board.extend_marks_down();
+        board.extend_marks_down();
+        let cmd = board.deprioritize_selected_item();
+        run(&mut board, cmd);
+        board.move_up();
+        board.extend_marks_up();
+        assert_eq!(marks(&board), [[3, 4, 5]]);
+    }
+
+    #[test]
+    fn a_stale_block_move_changes_nothing() {
+        let mut board = board_with_scattered_marks(0);
+        let mut stale_redo = board.move_to_next_list(0).unwrap();
+        board.lists[0].items.truncate(3);
+        stale_redo.apply(&mut Context::from_board(&mut board));
+        assert_eq!(texts(&board, 0), ["A", "B", "C"]);
+
+        let cmd = board.move_to_next_list(0);
+        let mut stale_undo = run(&mut board, cmd);
+        board.lists[1].items.clear();
+        stale_undo.revert(&mut Context::from_board(&mut board));
+        assert_eq!(texts(&board, 0), ["B"]);
+    }
+
+    #[test]
+    fn extending_marks_past_the_end_keeps_them() {
+        let mut board = board_with_a_short_list();
+        for _ in 0..5 {
+            board.extend_marks_down();
+        }
+        assert_eq!(marks(&board), [[0, 1, 2]]);
+    }
+
+    #[test]
+    fn marking_in_an_empty_list_does_nothing() {
+        let mut board = board_with_empty_lists();
+        board.toggle_mark();
+        board.extend_marks_down();
+        assert!(!board.clear_marks());
+    }
+
+    #[test]
+    fn clearing_marks_reports_whether_there_were_any() {
+        let mut board = board_with_a_short_list();
+        board.toggle_mark();
+        assert!(board.clear_marks());
+        assert!(!board.clear_marks());
     }
 
     /// One list of eight three-row tasks, drawn ten rows high, so three fit.

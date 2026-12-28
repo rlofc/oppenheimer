@@ -113,13 +113,16 @@ If a `.templates` folder exists in the current directory, its `default.md` is us
 | `Ctrl + Down` or `Ctrl + j`    | Deprioritize selected item    |
 | `Ctrl + Up` or `Ctrl + k`      | Prioritize selected item      |
 | `Ctrl + PageUp` / `Ctrl + PageDown` | Move item up or down a page |
+| `m`                            | Mark or unmark an item. The move keys above and `Space` then act on all marked items |
+| `Shift + Down` or `Shift + j`  | Mark the item and the one below; going back unmarks |
+| `Shift + Up` or `Shift + k`    | Mark the item and the one above; going back unmarks |
 | `Shift + Left` or `Shift + h`  | Shuffle list forward          |
 | `Shift + Right` or `Shift + l` | Shuffle list back             |
 | `Enter`                        | Edit current item             |
-| `Space`                        | Toggle current item selection |
+| `Space`                        | Toggle current item, or all marked items: closes the open ones, or reopens them all if every one is done |
 | `Shift + d` or `D`             | Sweep every done item outside the last list into it, nearest list first, each stacked on top of the last |
 | `Tab`                          | Open item sub-board           |
-| `Esc`                          | Go back to the previous board; clears a lingering search highlight |
+| `Esc`                          | Clear marks. With none, go back to the previous board and clear a lingering search highlight |
 | `/`                            | Search                        |
 | `n`                            | Jump to the next search match |
 | `Shift + n` or `N`             | Jump to the previous search match |
@@ -186,6 +189,8 @@ Each style can have a foreground (`fg`) and a background (`bg`) color.
 - **`fringe_on`**: Style when an item fringe is set to `on` (when it has a sub-board).
 
 - **`fringe_off`**: Style when the fringe is set to `off`.
+
+- **`fringe_marked`**: Style for the fringe of a marked item.
 
 - **`selected`**: Style for selected items (usually used just to set the background).
 

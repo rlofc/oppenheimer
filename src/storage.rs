@@ -114,6 +114,7 @@ fn load_task_file(path: &Path, id: &str) -> BoardItem {
         claimed: front.claimed,
         dirty: false,
         status: None,
+        marked: false,
         read_at_mtime: None,
     }
 }
@@ -483,7 +484,11 @@ impl App {
             {
                 Some(idx) => idx,
                 None => {
-                    let insert_at = disk_pos.min(self.boards[board_index].lists.len());
+                    let list_count = self.boards[board_index].lists.len();
+                    let insert_at = disk_pos.min(list_count);
+                    if insert_at < list_count {
+                        self.drop_history(board_index);
+                    }
                     self.boards[board_index].lists.insert(
                         insert_at,
                         BoardList {
@@ -562,7 +567,8 @@ impl App {
                     lists.len() - 1
                 }
             };
-            let item = remove_keeping_cursor(&mut lists[from_list], from_index);
+            let mut item = remove_keeping_cursor(&mut lists[from_list], from_index);
+            item.marked = false;
             let to_index = position.min(lists[to_list].items.len());
             insert_keeping_cursor(&mut lists[to_list], to_index, item);
             moved_any = true;
@@ -578,6 +584,12 @@ impl App {
                 reference.source_item = Some(item);
             }
         }
+        self.drop_history(board_index);
+    }
+
+    /// Undo entries hold list and item indices, which another window's changes
+    /// can shift.
+    fn drop_history(&mut self, board_index: usize) {
         self.undo
             .retain(|command| command.board_index != board_index);
         self.redo
@@ -1220,6 +1232,7 @@ mod tests {
     fn test_idle_sync_board_applies_external_move() {
         let dir = temp_dir("idle_sync_move");
         let (mut app, id_a, id_b) = app_with_todo_and_done(&dir);
+        app.boards[0].lists[0].items[0].marked = true;
         app.redo.push_front(crate::BoardCommand::new(
             0,
             Box::new(crate::commands::ShuffleListCommand {
@@ -1243,7 +1256,34 @@ mod tests {
 
         assert_eq!(texts(&app.boards[0].lists[0]), vec!["Task B"]);
         assert_eq!(texts(&app.boards[0].lists[1]), vec!["Task A"]);
+        assert!(!app.boards[0].lists[1].items[0].marked);
         assert!(app.redo.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_list_added_by_another_window_drops_the_undo_history() {
+        let dir = temp_dir("external_list");
+        let (mut app, id_a, id_b) = app_with_todo_and_done(&dir);
+        app.boards[0].current_list = Some(0);
+        app.boards[0].lists[0].set_selection_index(1);
+        app.move_to_next_list();
+        fs::write(dir.join("newtask1.md"), "# Task N\n").unwrap();
+        fs::write(
+            dir.join("board.toml"),
+            format!(
+                "[[list]]\nname = \"Inbox\"\nitems = [\"newtask1\"]\n\n[[list]]\nname = \"To Do\"\nitems = [\"{id_a}\"]\n\n[[list]]\nname = \"Done\"\nitems = [\"{id_b}\"]\n"
+            ),
+        )
+        .unwrap();
+
+        app.idle_sync_board(0, &dir);
+        app.undo();
+
+        assert_eq!(texts(&app.boards[0].lists[0]), vec!["Task N"]);
+        assert_eq!(texts(&app.boards[0].lists[1]), vec!["Task A"]);
+        assert_eq!(texts(&app.boards[0].lists[2]), vec!["Task B"]);
 
         let _ = fs::remove_dir_all(&dir);
     }
