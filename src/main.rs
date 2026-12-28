@@ -127,17 +127,19 @@ Whenever you notice a new TODO, gap, bug, caveat, or any other actionable follow
 ## Command line options
 
 - `oppenheimer {board_name} add "title #tag1 #tag2"` - adds a new task to the board and prints the full path of the new task file. The task lands in the board's "UNLISTED" list, for you or the user to file into a list later.
+- `oppenheimer {board_name} add "title" --list=name` - same, but files the task at the end of list `name` (case-insensitive). Fails without adding anything if there's no such list.
 - `oppenheimer {board_name} add "title" --template=name` - same, but seeds the task's content from `.templates/name.md` instead of `.templates/default.md`.
 - `oppenheimer {board_name} print` - prints one line per existing task: `id=... title="..." list="..." status=<OPEN|CLOSED> tags=... path="..."`. Read-only.
 - `oppenheimer {board_name} print --open` - same, but only OPEN (not done) tasks. Add `--list=name` to also restrict to a single list. Each line also reports `claimed=<agent-id>` (or `claimed=-` if unclaimed).
 - `oppenheimer {board_name} claim <task_id_or_path> --id=<agent_id>` - marks a task as claimed by `<agent_id>` and prints its file path. `<task_id_or_path>` accepts either the bare id or a full path (e.g. what `add`/`print` return).
+- `oppenheimer {board_name} move <task_id_or_path> --list=name` - moves a task to the end of list `name` (case-insensitive) and prints its file path. Moving it to the list it's already in changes nothing. Fails, listing the board's lists, if there's no such list.
 - `oppenheimer {board_name} close --id=<task_id_or_path>` - marks a task as done and prints its file path. `<task_id_or_path>` accepts either the bare id or a full path.
 - `oppenheimer {board_name} next [--list=name]` - prints the path of the first OPEN, unclaimed task in `--list` (or a list named "next"/"todo" if omitted), and nothing (non-zero exit) if there isn't one. Read-only.
 
 ## Workflow
 
 1. **De-dupe first.** Run `oppenheimer {board_name} print --open` on the board the task belongs to and check whether a task with the same intent already exists, regardless of exact wording. If it does, don't add another. If a similar one turns up CLOSED (drop `--open` to see it) but the issue has resurfaced, add a fresh task rather than trying to reopen the old one.
-2. **Add the task.** Only once you've confirmed it isn't a duplicate, run `oppenheimer {board_name} add "short, specific title #relevant-tags"`. Note the file path it prints.
+2. **Add the task.** Only once you've confirmed it isn't a duplicate, run `oppenheimer {board_name} add "short, specific title #relevant-tags"`. Note the file path it prints. If the user named a list for it, or the board's lists make the right one obvious, add `--list=name`. Otherwise leave it in UNLISTED for the user to file. To change an existing task's list later, use `move`.
 3. **Fill in the task file at that path.**
    - If the file already has content below the title (a template was applied), adhere to that template: keep its headings/checklist structure and fill in each section faithfully instead of writing freeform notes.
    - If the file has no content below the title (no template), add concise context under the title as plain markdown - what you found, why it matters, and relevant file/line references.
@@ -434,7 +436,7 @@ fn centered_rect(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
     area
 }
 
-const USAGE: &str = "Usage: oppenheimer <board_name> [add \"title #tag1 #tag2\" [--template=name] | print [--list=name] [--open] | claim <task_id_or_path> --id=<agent_id> | close --id=<task_id_or_path> | next [--list=name] | migrate <old_board.md> | install-skill | install-templates | install-commands]";
+const USAGE: &str = "Usage: oppenheimer <board_name> [add \"title #tag1 #tag2\" [--template=name] [--list=name] | print [--list=name] [--open] | claim <task_id_or_path> --id=<agent_id> | move <task_id_or_path> --list=name | close --id=<task_id_or_path> | next [--list=name] | migrate <old_board.md> | install-skill | install-templates | install-commands]";
 
 const IDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -449,15 +451,23 @@ fn main() {
         Some("add") => {
             let mut title_parts = Vec::new();
             let mut template = None;
+            let mut list = None;
             for arg in args {
                 if let Some(name) = arg.strip_prefix("--template=") {
                     template = Some(name.to_string());
+                } else if let Some(name) = arg.strip_prefix("--list=") {
+                    list = Some(name.to_string());
                 } else {
                     title_parts.push(arg);
                 }
             }
             let title = title_parts.join(" ");
-            match App::add_task(board_name.into(), &title, template.as_deref()) {
+            match App::add_task(
+                board_name.into(),
+                &title,
+                template.as_deref(),
+                list.as_deref(),
+            ) {
                 Ok(path) => println!("{}", path.display()),
                 Err(err) => {
                     eprintln!("{err}");
@@ -535,6 +545,28 @@ fn main() {
                 std::process::exit(1);
             };
             match App::close_task(board_name.into(), &task_ref) {
+                Ok(path) => println!("{}", path.display()),
+                Err(err) => {
+                    eprintln!("{err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("move") => {
+            let mut task_ref = None;
+            let mut list = None;
+            for arg in args {
+                if let Some(name) = arg.strip_prefix("--list=") {
+                    list = Some(name.to_string());
+                } else if task_ref.is_none() {
+                    task_ref = Some(arg);
+                }
+            }
+            let (Some(task_ref), Some(list)) = (task_ref, list) else {
+                eprintln!("Usage: oppenheimer <board_name> move <task_id_or_path> --list=name");
+                std::process::exit(1);
+            };
+            match App::move_task(board_name.into(), &task_ref, &list) {
                 Ok(path) => println!("{}", path.display()),
                 Err(err) => {
                     eprintln!("{err}");
@@ -735,19 +767,44 @@ impl App {
         app
     }
 
-    /// Leaves `board.toml` alone, so the task waits in "UNLISTED".
+    /// Without a list, `board.toml` is left alone and the task waits in
+    /// "UNLISTED".
     fn add_task(
         board_dir: PathBuf,
         title: &str,
         template: Option<&str>,
+        list: Option<&str>,
     ) -> Result<PathBuf, String> {
         if title.is_empty() {
             return Err("Task title cannot be empty.".to_string());
+        }
+        if let Some(list) = list {
+            return App::add_task_to_list(board_dir, title, template, list);
         }
 
         let id_config = App::load_config().ids;
         let path = storage::write_new_task(&board_dir, title, load_template(template), &id_config)
             .map_err(|err| format!("Failed to write the new task: {err}"))?;
+        path.canonicalize()
+            .map_err(|err| format!("Task saved but failed to resolve its path: {err}"))
+    }
+
+    /// Checks the list before writing anything, so a typo leaves no stray task.
+    fn add_task_to_list(
+        board_dir: PathBuf,
+        title: &str,
+        template: Option<&str>,
+        list: &str,
+    ) -> Result<PathBuf, String> {
+        if !board_dir.exists() {
+            return Err(format!("Board '{}' does not exist.", board_dir.display()));
+        }
+        let mut app = App::new(board_dir, false);
+        let task_id = app.add_into_list(title, load_template(template), list)?;
+        app.try_save_board()
+            .map_err(|err| format!("Failed to save the new task: {err}"))?;
+
+        let path = app.board_dir.join(format!("{task_id}.md"));
         path.canonicalize()
             .map_err(|err| format!("Task saved but failed to resolve its path: {err}"))
     }
@@ -795,6 +852,73 @@ impl App {
             .map_err(|err| format!("Task closed but failed to resolve its path: {err}"))
     }
 
+    fn move_task(board_dir: PathBuf, task_ref: &str, list_name: &str) -> Result<PathBuf, String> {
+        if !board_dir.exists() {
+            return Err(format!("Board '{}' does not exist.", board_dir.display()));
+        }
+        let task_id = task_id_from_ref(task_ref)?;
+
+        let mut app = App::new(board_dir, false);
+        if app.file_into_list(&task_id, list_name)? {
+            app.try_save_board()
+                .map_err(|err| format!("Failed to save the board: {err}"))?;
+        }
+
+        let path = app.board_dir.join(format!("{task_id}.md"));
+        path.canonicalize()
+            .map_err(|err| format!("Task moved but failed to resolve its path: {err}"))
+    }
+
+    fn add_into_list(
+        &mut self,
+        title: &str,
+        content: String,
+        list_name: &str,
+    ) -> Result<String, String> {
+        let to_list = self.root_list_index(list_name)?;
+        let mut item = BoardItem::new(title);
+        item.id = ids::unique_in(&self.board_dir, &self.config.ids);
+        item.content = content;
+        // The id is set already, so the save only writes the file if dirty.
+        item.mark_dirty();
+        let task_id = item.id.clone();
+        self.boards[0].lists[to_list].items.push(item);
+        Ok(task_id)
+    }
+
+    /// Returns `false` for a task that's in that list already.
+    fn file_into_list(&mut self, task_id: &str, list_name: &str) -> Result<bool, String> {
+        let to_list = self.root_list_index(list_name)?;
+        let lists = &mut self.boards[0].lists;
+        let Some((from_list, from_index)) = storage::find_item(lists, task_id) else {
+            return Err(format!("No task with id '{task_id}' found on this board."));
+        };
+        if from_list == to_list {
+            return Ok(false);
+        }
+        let item = lists[from_list].items.remove(from_index);
+        lists[to_list].items.push(item);
+        Ok(true)
+    }
+
+    fn root_list_index(&self, list_name: &str) -> Result<usize, String> {
+        let lists = &self.boards[0].lists;
+        let wanted = list_name.to_lowercase();
+        lists
+            .iter()
+            .position(|list| list.name.to_lowercase() == wanted)
+            .ok_or_else(|| {
+                if lists.is_empty() {
+                    return "This board has no lists.".to_string();
+                }
+                let names: Vec<&str> = lists.iter().map(|list| list.name.as_str()).collect();
+                format!(
+                    "No list named '{list_name}' found. Lists: {}.",
+                    names.join(", ")
+                )
+            })
+    }
+
     fn find_root_item_mut(&mut self, task_id: &str) -> Option<&mut BoardItem> {
         self.boards[0]
             .lists
@@ -814,14 +938,7 @@ impl App {
             .map_err(|err| format!("Failed to resolve board path: {err}"))?;
 
         let target_list = match list_filter {
-            Some(name) => {
-                let lower = name.to_lowercase();
-                app.boards[0]
-                    .lists
-                    .iter()
-                    .find(|list| list.name.to_lowercase() == lower)
-                    .ok_or_else(|| format!("No list named '{name}' found."))?
-            }
+            Some(name) => &app.boards[0].lists[app.root_list_index(name)?],
             None => app.boards[0]
                 .lists
                 .iter()
@@ -1841,5 +1958,112 @@ mod tests {
 
         assert_eq!(find_template(&outer, "default"), Some(here));
         assert_eq!(find_template(&sub, "default"), None);
+    }
+
+    fn board_with_inbox_and_todo(dir: &Path) -> (App, String) {
+        let mut app = App {
+            boards: vec![Board::default()],
+            board_dir: dir.to_path_buf(),
+            ..Default::default()
+        };
+        app.boards[0].lists.push(BoardList {
+            name: "Inbox".to_string(),
+            items: vec![BoardItem::new("Task A"), BoardItem::new("Task B")],
+            ..Default::default()
+        });
+        app.boards[0].lists.push(BoardList {
+            name: "TODO".to_string(),
+            items: vec![BoardItem::new("Task C")],
+            ..Default::default()
+        });
+        app.save_board();
+        let id_a = app.boards[0].lists[0].items[0].id.clone();
+        (app, id_a)
+    }
+
+    fn titles(list: &BoardList) -> Vec<&str> {
+        list.items.iter().map(|item| item.text.as_str()).collect()
+    }
+
+    #[test]
+    fn file_into_list_appends_to_the_named_list() {
+        let dir = temp_dir("file_into_list");
+        let (mut app, id_a) = board_with_inbox_and_todo(&dir);
+
+        assert_eq!(app.file_into_list(&id_a, "todo"), Ok(true));
+
+        assert_eq!(titles(&app.boards[0].lists[0]), vec!["Task B"]);
+        assert_eq!(titles(&app.boards[0].lists[1]), vec!["Task C", "Task A"]);
+    }
+
+    #[test]
+    fn file_into_list_into_its_own_list_changes_nothing() {
+        let dir = temp_dir("file_into_same_list");
+        let (mut app, id_a) = board_with_inbox_and_todo(&dir);
+
+        assert_eq!(app.file_into_list(&id_a, "INBOX"), Ok(false));
+
+        assert_eq!(titles(&app.boards[0].lists[0]), vec!["Task A", "Task B"]);
+    }
+
+    #[test]
+    fn file_into_list_names_the_lists_when_one_is_missing() {
+        let dir = temp_dir("file_into_missing_list");
+        let (mut app, id_a) = board_with_inbox_and_todo(&dir);
+
+        let err = app.file_into_list(&id_a, "Doing").unwrap_err();
+
+        assert_eq!(err, "No list named 'Doing' found. Lists: Inbox, TODO.");
+    }
+
+    #[test]
+    fn file_into_list_reports_an_unknown_task() {
+        let dir = temp_dir("file_into_unknown_task");
+        let (mut app, _) = board_with_inbox_and_todo(&dir);
+
+        let err = app.file_into_list("nosuchid", "TODO").unwrap_err();
+
+        assert_eq!(err, "No task with id 'nosuchid' found on this board.");
+    }
+
+    #[test]
+    fn add_into_list_writes_the_task_into_that_list() {
+        let dir = temp_dir("add_into_list");
+        let (mut app, _) = board_with_inbox_and_todo(&dir);
+
+        let task_id = app.add_into_list("Task D", String::new(), "todo").unwrap();
+        app.save_board();
+
+        assert!(dir.join(format!("{task_id}.md")).is_file());
+        assert_eq!(titles(&app.boards[0].lists[1]), vec!["Task C", "Task D"]);
+        let board_toml = fs::read_to_string(dir.join("board.toml")).unwrap();
+        assert!(!board_toml.contains("UNLISTED"));
+        assert!(board_toml.contains(&task_id));
+    }
+
+    #[test]
+    fn add_into_list_with_an_unknown_list_adds_nothing() {
+        let dir = temp_dir("add_into_missing_list");
+        let (mut app, _) = board_with_inbox_and_todo(&dir);
+
+        let err = app
+            .add_into_list("Task D", String::new(), "Doing")
+            .unwrap_err();
+
+        assert_eq!(err, "No list named 'Doing' found. Lists: Inbox, TODO.");
+        assert_eq!(app.boards[0].lists[1].items.len(), 1);
+    }
+
+    #[test]
+    fn root_list_index_on_a_board_without_lists() {
+        let app = App {
+            boards: vec![Board::default()],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            app.root_list_index("todo"),
+            Err("This board has no lists.".to_string())
+        );
     }
 }

@@ -191,7 +191,7 @@ fn apply_refreshed_content(item: &mut BoardItem, fresh: BoardItem) {
     item.claimed = fresh.claimed;
 }
 
-fn find_item(lists: &[BoardList], id: &str) -> Option<(usize, usize)> {
+pub(crate) fn find_item(lists: &[BoardList], id: &str) -> Option<(usize, usize)> {
     lists.iter().enumerate().find_map(|(list_index, list)| {
         let item_index = list.items.iter().position(|item| item.id == id)?;
         Some((list_index, item_index))
@@ -343,15 +343,24 @@ impl App {
         }
         items.sort_by(|a, b| a.id.cmp(&b.id));
         let lists = &mut self.boards[board_index].lists;
-        if let Some(list) = lists
+        let existing = lists
             .iter_mut()
-            .find(|list| list.name.to_lowercase() == "unlisted")
-        {
+            .find(|list| list.name.to_lowercase() == "unlisted");
+        let list_name = existing
+            .as_ref()
+            .map_or("UNLISTED".to_string(), |list| list.name.clone());
+        // Record where orphans landed, so a later move made elsewhere is
+        // applied instead of saved over.
+        let synced = self.synced_list_membership.entry(board_index).or_default();
+        for item in &items {
+            synced.insert(item.id.clone(), list_name.clone());
+        }
+        if let Some(list) = existing {
             list.items.extend(items);
             return;
         }
         let list = BoardList {
-            name: "UNLISTED".to_string(),
+            name: list_name,
             items,
             ..Default::default()
         };
@@ -431,8 +440,12 @@ impl App {
         // wait for it.
         if self.staged.is_none() {
             self.apply_external_moves(board_index, &disk_meta);
+            // Extend rather than replace, to keep adopted orphans that
+            // board.toml doesn't list yet.
             self.synced_list_membership
-                .insert(board_index, list_membership(&disk_meta));
+                .entry(board_index)
+                .or_default()
+                .extend(list_membership(&disk_meta));
         }
 
         for (disk_pos, disk_list) in disk_meta.lists.iter().enumerate() {
@@ -629,7 +642,10 @@ impl App {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or_default();
-            if !keep_ids.contains(stem) {
+            // Remove only tasks this session removed. Unknown files may be
+            // another process's, written after this save's merge.
+            let removed_here = self.known_task_ids.contains(stem) && !keep_ids.contains(stem);
+            if removed_here {
                 if path.is_dir() {
                     fs::remove_dir_all(&path)?;
                 } else {
@@ -1193,6 +1209,48 @@ mod tests {
         let on_disk = read_board_meta(&dir);
         assert_eq!(on_disk.lists[0].items, vec![id_b]);
         assert_eq!(on_disk.lists[1].items, vec![id_a]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_idle_sync_applies_a_move_of_an_adopted_orphan() {
+        let dir = temp_dir("idle_sync_orphan_move");
+        let (mut app, id_a, id_b) = app_with_todo_and_done(&dir);
+        let orphan_id = "orphan01";
+        fs::write(
+            dir.join(format!("{orphan_id}.md")),
+            "+++\ntags = []\ndone = false\n+++\n# Added by the CLI\n",
+        )
+        .unwrap();
+        app.idle_sync_board(0, &dir);
+        app.idle_sync_board(0, &dir);
+        assert_eq!(texts(&app.boards[0].lists[2]), vec!["Added by the CLI"]);
+
+        fs::write(
+            dir.join("board.toml"),
+            format!(
+                "[[list]]\nname = \"To Do\"\nitems = [\"{id_a}\", \"{id_b}\"]\n\n[[list]]\nname = \"Done\"\nitems = [\"{orphan_id}\"]\n"
+            ),
+        )
+        .unwrap();
+        app.idle_sync_board(0, &dir);
+
+        assert_eq!(texts(&app.boards[0].lists[1]), vec!["Added by the CLI"]);
+        assert!(app.boards[0].lists[2].items.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_save_leaves_files_it_never_knew_about() {
+        let dir = temp_dir("save_leaves_unknown");
+        let (mut app, _, _) = app_with_todo_and_done(&dir);
+        fs::write(dir.join("peer.tmp"), "half-written").unwrap();
+
+        app.save_board();
+
+        assert!(dir.join("peer.tmp").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

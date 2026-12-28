@@ -76,9 +76,10 @@ Tag a task `#spec-needed` and run `/specify`. It looks for the tagged tasks and 
 ## Command line
 
 - `oppenheimer <board_name>` opens the board in the TUI, creating the folder if it doesn't exist yet.
-- `oppenheimer <board_name> add "title #tag1 #tag2"` adds a task to the board's `UNLISTED` list, without touching `board.toml`. `--template=custom` seeds its content from `.templates/custom.md`.
+- `oppenheimer <board_name> add "title #tag1 #tag2"` adds a task to the board's `UNLISTED` list, without touching `board.toml`. `--template=custom` seeds its content from `.templates/custom.md`. `--list=name` files it straight into that list instead.
 - `oppenheimer <board_name> print` prints one labeled line per task. `--list=name` and `--open` narrow it down.
 - `oppenheimer <board_name> claim <task_id_or_path> --id=<agent_id>` marks a task as claimed by that agent.
+- `oppenheimer <board_name> move <task_id_or_path> --list=name` moves a task to the end of that list.
 - `oppenheimer <board_name> close --id=<task_id_or_path>` marks a task done. Idempotent.
 - `oppenheimer <board_name> next [--list=name]` prints the first OPEN, unclaimed task in "next" or "todo".
 - `oppenheimer <board_name> migrate <old_board.md>` converts a pre-0.6 single-file board into a board folder. See [Moving from 0.5.x to 0.6](#moving-from-05x-to-06).
@@ -86,7 +87,7 @@ Tag a task `#spec-needed` and run `/specify`. It looks for the tagged tasks and 
 - `oppenheimer <board_name> install-templates` installs `.templates/default.md` with the Story and Specification skeleton.
 - `oppenheimer <board_name> install-commands` installs the `/next` and `/specify` slash commands.
 
-Every one of these prints the path (or paths) it wrote. `print` and `next` are read-only and need the board to exist already - `next` exits non-zero when nothing is eligible. `claim` and `close` take either the bare 8-character id or any path ending in `<id>.md`.
+Every one of these prints the path (or paths) it wrote. `print` and `next` are read-only and need the board to exist already - `next` exits non-zero when nothing is eligible. `claim`, `move` and `close` take either the bare 8-character id or any path ending in `<id>.md`.
 
 ### Task templates
 
